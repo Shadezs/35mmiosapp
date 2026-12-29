@@ -1,0 +1,142 @@
+import Testing
+import Foundation
+import simd
+@testable import MyApp
+
+struct HalideRollTests {
+
+    // MARK: - JSON Catalog Loading
+
+    @Test func catalogLoadsAllGear() {
+        let catalog = GearCatalog.loadFromBundle(bundle: Bundle(for: BundleAnchor.self))
+        let mainCatalog = catalog.films.isEmpty ? GearCatalog.shared : catalog
+        #expect(mainCatalog.cameras.count == 3)
+        #expect(mainCatalog.lenses.count == 4)
+        #expect(mainCatalog.films.count == 4)
+        #expect(mainCatalog.films.contains { $0.type == .slide })
+        #expect(mainCatalog.films.contains { $0.isMonochrome })
+        #expect(mainCatalog.films.contains { $0.whiteBalanceKelvin == 3200 })
+    }
+
+    // MARK: - Exposure & Light Metering
+
+    @Test func ev100MatchesSunny16Rule() {
+        // Sunny 16: f/16, 1/100s, ISO 100 -> EV100 ~= 14.64
+        let ev = PipelineMath.ev100(aperture: 16.0, shutterSeconds: 1.0 / 100.0, iso: 100.0)
+        #expect(abs(ev - 14.643856) < 0.01)
+    }
+
+    @Test func exposureReciprocityEquivalentStops() {
+        let evA = PipelineMath.ev100(aperture: 2.8, shutterSeconds: 1.0 / 250.0, iso: 400.0)
+        let evB = PipelineMath.ev100(aperture: 4.0, shutterSeconds: 1.0 / 125.0, iso: 400.0)
+        let evC = PipelineMath.ev100(aperture: 2.8, shutterSeconds: 1.0 / 500.0, iso: 800.0)
+        #expect(abs(evA - evB) < 0.05)
+        #expect(abs(evA - evC) < 0.05)
+    }
+
+    @Test func overAndUnderExposureShiftLinearGain() {
+        let meter = PipelineMath.ev100(aperture: 4.0, shutterSeconds: 1.0 / 125.0, iso: 400.0)
+        let normal = CameraSettings(aperture: 4.0, shutterSeconds: 1.0 / 125.0, iso: 400)
+        let over1 = CameraSettings(aperture: 2.8, shutterSeconds: 1.0 / 125.0, iso: 400)
+        let under2 = CameraSettings(aperture: 8.0, shutterSeconds: 1.0 / 125.0, iso: 400)
+
+        let normalGain = PipelineMath.linearExposureGain(deltaStops: PipelineMath.exposureDeltaStops(selected: normal, meteredEV100: meter))
+        let overGain = PipelineMath.linearExposureGain(deltaStops: PipelineMath.exposureDeltaStops(selected: over1, meteredEV100: meter))
+        let underGain = PipelineMath.linearExposureGain(deltaStops: PipelineMath.exposureDeltaStops(selected: under2, meteredEV100: meter))
+
+        #expect(abs(normalGain - 1.0) < 0.01)
+        #expect(overGain > 1.9 && overGain < 2.15)
+        #expect(underGain > 0.22 && underGain < 0.28)
+    }
+
+    // MARK: - Transfer Functions
+
+    @Test func srgbLinearRoundTrip() {
+        for v in [0.0, 0.02, 0.18, 0.5, 0.85, 1.0] as [Float] {
+            let back = PipelineMath.linearToSRGB(PipelineMath.srgbToLinear(v))
+            #expect(abs(back - v) < 0.001)
+        }
+    }
+
+    // MARK: - H&D Characteristic Film Curve
+
+    @Test func hdCurveIsMonotonicAndBounded() {
+        let curve = ChannelCurve(dMin: 0.18, dMax: 2.15, gamma: 0.64, toe: 0.38, shoulder: 0.32, exposureOffset: 0.0)
+        let exposures: [Float] = [0.001, 0.01, 0.05, 0.18, 0.5, 2.0, 8.0, 32.0]
+        var prev = PipelineMath.hdDensity(linearExposure: exposures[0], curve: curve)
+        #expect(prev >= curve.dMin && prev <= curve.dMax)
+        for e in exposures.dropFirst() {
+            let d = PipelineMath.hdDensity(linearExposure: e, curve: curve)
+            #expect(d >= prev)
+            #expect(d >= curve.dMin && d <= curve.dMax)
+            prev = d
+        }
+    }
+
+    @Test func pushDevelopmentIncreasesDensityAndMidtoneContrast() {
+        let curve = ChannelCurve(dMin: 0.18, dMax: 2.15, gamma: 0.64, toe: 0.38, shoulder: 0.32, exposureOffset: 0.0)
+        let normal = PipelineMath.hdDensity(linearExposure: 0.18, curve: curve, pushPullStops: 0.0)
+        let pushed = PipelineMath.hdDensity(linearExposure: 0.18, curve: curve, pushPullStops: 2.0)
+        let pulled = PipelineMath.hdDensity(linearExposure: 0.18, curve: curve, pushPullStops: -2.0)
+        #expect(pushed > normal)
+        #expect(normal > pulled)
+    }
+
+    @Test func slideAndNegativeScanDirection() {
+        let curve = ChannelCurve(dMin: 0.10, dMax: 2.50, gamma: 1.0, toe: 0.25, shoulder: 0.25, exposureOffset: 0.0)
+        let negDark = PipelineMath.scanDensityToLinear(density: 0.3, curve: curve, type: .negative)
+        let negBright = PipelineMath.scanDensityToLinear(density: 2.2, curve: curve, type: .negative)
+        #expect(negBright > negDark)
+
+        let slideBright = PipelineMath.scanDensityToLinear(density: 0.3, curve: curve, type: .slide)
+        let slideDark = PipelineMath.scanDensityToLinear(density: 2.2, curve: curve, type: .slide)
+        #expect(slideBright > slideDark)
+    }
+
+    // MARK: - Reciprocity, Grain, Halation & Lens Math
+
+    @Test func reciprocityFailureOnlyAppliesPastCriticalTime() {
+        let rec = ReciprocityParams(criticalSeconds: 1.0, exponent: 1.25, colorShift: [0.02, -0.01, 0.04])
+        #expect(PipelineMath.reciprocityStopLoss(shutterSeconds: 0.25, params: rec) == 0.0)
+        #expect(PipelineMath.reciprocityStopLoss(shutterSeconds: 1.0, params: rec) == 0.0)
+        let loss4s = PipelineMath.reciprocityStopLoss(shutterSeconds: 4.0, params: rec)
+        #expect(loss4s < -0.3)
+    }
+
+    @Test func grainScalesWithISOAndPeaksNearMidtones() {
+        let g = GrainParams(baseAmount: 0.04, size: 1.2, colorVariation: 0.3, densityPeak: 0.45, densityWidth: 0.35)
+        let lowISO = PipelineMath.grainAmplitude(normalizedDensity: 0.45, iso: 100, params: g)
+        let highISO = PipelineMath.grainAmplitude(normalizedDensity: 0.45, iso: 3200, params: g)
+        let mid = PipelineMath.grainAmplitude(normalizedDensity: 0.45, iso: 400, params: g)
+        let deepShadow = PipelineMath.grainAmplitude(normalizedDensity: 0.0, iso: 400, params: g)
+        #expect(highISO > lowISO * 3.0)
+        #expect(mid > deepShadow)
+    }
+
+    @Test func halationThresholdsBrightHighlights() {
+        let h = HalationParams(enabled: true, strength: 0.5, threshold: 1.0, radius: 0.02, tint: [1, 0.25, 0.05])
+        #expect(PipelineMath.halationExcess(linearLuminance: 0.5, params: h) == 0.0)
+        #expect(PipelineMath.halationExcess(linearLuminance: 4.0, params: h) > 1.5)
+    }
+
+    @Test func lensVignetteDoFAndStarburstsBehavePhysically() {
+        let vCenter = PipelineMath.vignetteFactor(radiusNormalized: 0.0, strength: 0.55, power: 3.0, aperture: 1.4, maxAperture: 1.4)
+        let vCornerOpen = PipelineMath.vignetteFactor(radiusNormalized: 1.0, strength: 0.55, power: 3.0, aperture: 1.4, maxAperture: 1.4)
+        let vCornerStopped = PipelineMath.vignetteFactor(radiusNormalized: 1.0, strength: 0.55, power: 3.0, aperture: 11.0, maxAperture: 1.4)
+        #expect(vCenter == 1.0)
+        #expect(vCornerOpen < vCornerStopped)
+
+        let cocInFocus = PipelineMath.circleOfConfusion(pixelDepthMeters: 2.0, focusDistanceMeters: 2.0, focalLengthMM: 50, aperture: 1.4)
+        let cocWide = PipelineMath.circleOfConfusion(pixelDepthMeters: 8.0, focusDistanceMeters: 2.0, focalLengthMM: 50, aperture: 1.4)
+        let cocStopped = PipelineMath.circleOfConfusion(pixelDepthMeters: 8.0, focusDistanceMeters: 2.0, focalLengthMM: 50, aperture: 16.0)
+        #expect(cocInFocus < 0.0001)
+        #expect(cocWide > cocStopped * 5.0)
+
+        #expect(PipelineMath.starburstSpikeCount(bladeCount: 6) == 6)
+        #expect(PipelineMath.starburstSpikeCount(bladeCount: 7) == 14)
+        #expect(PipelineMath.starburstStrength(aperture: 1.4) == 0.0)
+        #expect(PipelineMath.starburstStrength(aperture: 16.0) == 1.0)
+    }
+}
+
+private final class BundleAnchor {}

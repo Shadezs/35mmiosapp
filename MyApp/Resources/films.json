@@ -1,0 +1,222 @@
+[
+  {
+    "id": "solis-400",
+    "name": "Solis 400",
+    "code": "SL-400",
+    "subtitle": "Warm Portrait Negative",
+    "process": "C-41",
+    "type": "negative",
+    "baseISO": 400,
+    "accentHex": "E3A15D",
+    "isMonochrome": false,
+    "whiteBalanceKelvin": 5500,
+    "spectralMatrix": [
+      1.04, 0.06, -0.04,
+      0.01, 0.98, 0.04,
+      -0.02, 0.05, 0.91
+    ],
+    "halation": {
+      "enabled": true,
+      "strength": 0.26,
+      "threshold": 1.15,
+      "radius": 0.018,
+      "tint": [1.0, 0.34, 0.08]
+    },
+    "curves": {
+      "red":   { "dMin": 0.18, "dMax": 2.15, "gamma": 0.64, "toe": 0.38, "shoulder": 0.32, "exposureOffset": 0.05 },
+      "green": { "dMin": 0.22, "dMax": 2.18, "gamma": 0.65, "toe": 0.40, "shoulder": 0.34, "exposureOffset": 0.00 },
+      "blue":  { "dMin": 0.28, "dMax": 2.22, "gamma": 0.62, "toe": 0.42, "shoulder": 0.36, "exposureOffset": -0.04 }
+    },
+    "orangeMask": [0.16, 0.24, 0.34],
+    "crosstalkMatrix": [
+      0.92, 0.06, 0.02,
+      0.04, 0.93, 0.03,
+      0.02, 0.05, 0.93
+    ],
+    "reciprocity": {
+      "criticalSeconds": 1.0,
+      "exponent": 1.18,
+      "colorShift": [0.02, -0.01, 0.04]
+    },
+    "grain": {
+      "baseAmount": 0.042,
+      "size": 1.25,
+      "colorVariation": 0.38,
+      "densityPeak": 0.42,
+      "densityWidth": 0.36
+    },
+    "scannerMatrix": [
+      1.05, -0.02, -0.02,
+      0.01, 1.01, -0.01,
+      -0.01, 0.02, 0.94
+    ],
+    "scannerContrast": 1.08,
+    "scannerWarmth": 0.06,
+    "notes": "Generous highlight latitude, honeyed skin tones, and velvety shadow transition."
+  },
+  {
+    "id": "chroma-100",
+    "name": "Chroma 100",
+    "code": "CH-100",
+    "subtitle": "Punchy Slide Reversal",
+    "process": "E-6",
+    "type": "slide",
+    "baseISO": 100,
+    "accentHex": "D94E5A",
+    "isMonochrome": false,
+    "whiteBalanceKelvin": 5500,
+    "spectralMatrix": [
+      1.12, -0.08, -0.04,
+      -0.05, 1.10, -0.04,
+      -0.03, -0.04, 1.14
+    ],
+    "halation": {
+      "enabled": true,
+      "strength": 0.14,
+      "threshold": 1.65,
+      "radius": 0.011,
+      "tint": [1.0, 0.46, 0.14]
+    },
+    "curves": {
+      "red":   { "dMin": 0.05, "dMax": 2.95, "gamma": 1.38, "toe": 0.18, "shoulder": 0.22, "exposureOffset": 0.02 },
+      "green": { "dMin": 0.06, "dMax": 2.98, "gamma": 1.42, "toe": 0.16, "shoulder": 0.20, "exposureOffset": 0.00 },
+      "blue":  { "dMin": 0.06, "dMax": 3.00, "gamma": 1.40, "toe": 0.17, "shoulder": 0.21, "exposureOffset": 0.03 }
+    },
+    "orangeMask": [0.0, 0.0, 0.0],
+    "crosstalkMatrix": [
+      1.08, -0.05, -0.03,
+      -0.04, 1.07, -0.03,
+      -0.02, -0.04, 1.06
+    ],
+    "reciprocity": {
+      "criticalSeconds": 1.0,
+      "exponent": 1.26,
+      "colorShift": [-0.02, 0.05, -0.03]
+    },
+    "grain": {
+      "baseAmount": 0.018,
+      "size": 0.85,
+      "colorVariation": 0.24,
+      "densityPeak": 0.50,
+      "densityWidth": 0.30
+    },
+    "scannerMatrix": [
+      1.10, -0.05, -0.03,
+      -0.03, 1.08, -0.03,
+      -0.02, -0.03, 1.10
+    ],
+    "scannerContrast": 1.16,
+    "scannerWarmth": -0.01,
+    "notes": "Tight exposure latitude with luminous primaries, deep blacks, and jewel-like greens."
+  },
+  {
+    "id": "nocturne-800t",
+    "name": "Nocturne 800T",
+    "code": "NC-800T",
+    "subtitle": "Tungsten Cinema Negative",
+    "process": "ECN-2",
+    "type": "negative",
+    "baseISO": 800,
+    "accentHex": "4FA3B8",
+    "isMonochrome": false,
+    "whiteBalanceKelvin": 3200,
+    "spectralMatrix": [
+      0.86, 0.03, 0.02,
+      -0.02, 0.99, 0.06,
+      0.01, 0.04, 1.26
+    ],
+    "halation": {
+      "enabled": true,
+      "strength": 0.68,
+      "threshold": 0.85,
+      "radius": 0.028,
+      "tint": [1.0, 0.20, 0.04]
+    },
+    "curves": {
+      "red":   { "dMin": 0.16, "dMax": 2.08, "gamma": 0.58, "toe": 0.44, "shoulder": 0.38, "exposureOffset": -0.04 },
+      "green": { "dMin": 0.20, "dMax": 2.14, "gamma": 0.62, "toe": 0.42, "shoulder": 0.36, "exposureOffset": 0.02 },
+      "blue":  { "dMin": 0.24, "dMax": 2.22, "gamma": 0.64, "toe": 0.38, "shoulder": 0.34, "exposureOffset": 0.12 }
+    },
+    "orangeMask": [0.14, 0.22, 0.32],
+    "crosstalkMatrix": [
+      0.90, 0.05, 0.05,
+      0.02, 0.92, 0.06,
+      0.03, 0.04, 0.93
+    ],
+    "reciprocity": {
+      "criticalSeconds": 1.0,
+      "exponent": 1.22,
+      "colorShift": [-0.04, 0.02, 0.07]
+    },
+    "grain": {
+      "baseAmount": 0.058,
+      "size": 1.45,
+      "colorVariation": 0.44,
+      "densityPeak": 0.38,
+      "densityWidth": 0.40
+    },
+    "scannerMatrix": [
+      0.98, -0.01, 0.02,
+      0.00, 1.02, 0.02,
+      0.03, 0.03, 1.08
+    ],
+    "scannerContrast": 1.12,
+    "scannerWarmth": -0.07,
+    "notes": "Remjet-free motion emulsion balanced for 3200K tungsten with bold crimson halation around practicals."
+  },
+  {
+    "id": "graphite-400",
+    "name": "Graphite 400",
+    "code": "GR-400",
+    "subtitle": "Gritty Panchromatic B&W",
+    "process": "D-76",
+    "type": "negative",
+    "baseISO": 400,
+    "accentHex": "B0B4BA",
+    "isMonochrome": true,
+    "whiteBalanceKelvin": 5500,
+    "spectralMatrix": [
+      0.34, 0.56, 0.10,
+      0.34, 0.56, 0.10,
+      0.34, 0.56, 0.10
+    ],
+    "halation": {
+      "enabled": true,
+      "strength": 0.22,
+      "threshold": 1.20,
+      "radius": 0.014,
+      "tint": [1.0, 0.96, 0.92]
+    },
+    "curves": {
+      "red":   { "dMin": 0.14, "dMax": 2.40, "gamma": 0.78, "toe": 0.26, "shoulder": 0.28, "exposureOffset": 0.0 },
+      "green": { "dMin": 0.14, "dMax": 2.40, "gamma": 0.78, "toe": 0.26, "shoulder": 0.28, "exposureOffset": 0.0 },
+      "blue":  { "dMin": 0.14, "dMax": 2.40, "gamma": 0.78, "toe": 0.26, "shoulder": 0.28, "exposureOffset": 0.0 }
+    },
+    "orangeMask": [0.0, 0.0, 0.0],
+    "crosstalkMatrix": [
+      1.0, 0.0, 0.0,
+      0.0, 1.0, 0.0,
+      0.0, 0.0, 1.0
+    ],
+    "reciprocity": {
+      "criticalSeconds": 1.0,
+      "exponent": 1.32,
+      "colorShift": [0.0, 0.0, 0.0]
+    },
+    "grain": {
+      "baseAmount": 0.072,
+      "size": 1.60,
+      "colorVariation": 0.0,
+      "densityPeak": 0.44,
+      "densityWidth": 0.42
+    },
+    "scannerMatrix": [
+      1.0, 0.0, 0.0,
+      0.0, 1.0, 0.0,
+      0.0, 0.0, 1.0
+    ],
+    "scannerContrast": 1.22,
+    "scannerWarmth": 0.01,
+    "notes": "Classic cubic-grain silver gelatin bite with rich micro-contrast and crisp shadow texture."
+  }
+]

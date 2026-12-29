@@ -1,0 +1,44 @@
+[
+  {
+    "id": "vektor-m1",
+    "name": "Vektor M-1",
+    "subtitle": "Brass Rangefinder · 1972",
+    "bodyStyle": "rangefinder",
+    "accentHex": "C89D54",
+    "surfaceHex": "1E1D1B",
+    "maxShutter": 1000,
+    "minShutterSeconds": 1.0,
+    "viewfinderCoverage": 0.85,
+    "defaultLensId": "luminar-35",
+    "hasCoupledMeter": true,
+    "shutterSignature": "cloth"
+  },
+  {
+    "id": "prism-slr7",
+    "name": "Prism SLR-7",
+    "subtitle": "Mechanical SLR · 1979",
+    "bodyStyle": "slr",
+    "accentHex": "D95338",
+    "surfaceHex": "151618",
+    "maxShutter": 1000,
+    "minShutterSeconds": 1.0,
+    "viewfinderCoverage": 0.96,
+    "defaultLensId": "kinetik-50",
+    "hasCoupledMeter": true,
+    "shutterSignature": "focalPlane"
+  },
+  {
+    "id": "pocket-35",
+    "name": "Pocket 35",
+    "subtitle": "Compact Clamshell · 1986",
+    "bodyStyle": "compact",
+    "accentHex": "7A9A78",
+    "surfaceHex": "252624",
+    "maxShutter": 500,
+    "minShutterSeconds": 1.0,
+    "viewfinderCoverage": 0.82,
+    "defaultLensId": "widefield-28",
+    "hasCoupledMeter": true,
+    "shutterSignature": "leaf"
+  }
+]
