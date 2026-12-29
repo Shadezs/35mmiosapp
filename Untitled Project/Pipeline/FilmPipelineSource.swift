@@ -166,6 +166,41 @@ nonisolated enum FilmPipelineShaderSource {
         return max(float3(0.0f), rgb);
     }
 
+    static inline float3 apertureOpticsRGB(
+        texture2d<float, access::read> source,
+        texture2d<float, access::read> depthMap,
+        float2 uv,
+        constant FilmUniforms& u
+    ) {
+        float3 rgb = lensOpticsRGB(source, uv, u);
+        if (u.flags1.y <= 0.5f) return rgb;
+
+        uint2 size = uint2(source.get_width(), source.get_height());
+        uint2 depthCoordinate = uint2(clamp(uv, 0.0f, 1.0f) * float2(max(uint2(1), size) - 1));
+        float depthM = max(u.apertureParams.x * 0.0011f, depthMap.read(depthCoordinate).r);
+        float focalMM = max(1.0f, u.apertureParams.x);
+        float focusMM = max(focalMM * 1.1f, u.apertureParams.y * 1000.0f);
+        float depthMM = depthM * 1000.0f;
+        float aperture = max(1.0f, u.lensVignette.z);
+        float cocMM = focalMM * focalMM * abs(depthMM - focusMM)
+            / (aperture * max(1.0f, focusMM - focalMM) * depthMM);
+        float radiusPixels = min(12.0f, cocMM * float(source.get_width()) / 36.0f);
+        if (radiusPixels < 0.75f) return rgb;
+
+        int bladeCount = int(clamp(u.apertureParams.z, 3.0f, 12.0f));
+        float sector = 6.28318530718f / float(bladeCount);
+        float3 bokeh = float3(0.0f);
+        for (int sampleIndex = 0; sampleIndex < 8; ++sampleIndex) {
+            float angle = (float(sampleIndex) + 0.5f) * (6.28318530718f / 8.0f);
+            float localAngle = fmod(angle + sector * 0.5f, sector) - sector * 0.5f;
+            float polygonRadius = cos(3.14159265359f / float(bladeCount)) / max(0.25f, cos(localAngle));
+            float2 pixelOffset = float2(cos(angle), sin(angle)) * (radiusPixels * polygonRadius);
+            float2 sampleUV = uv + pixelOffset / float2(size);
+            bokeh += sampleLensRGB(source, sampleUV, u);
+        }
+        return bokeh / 8.0f;
+    }
+
     static inline float3 exposedFilmRGB(float3 source, constant FilmUniforms& u) {
         float3 exposed = max(float3(0.0f), source);
         if (u.flags2.x > 0.5f) {
@@ -233,6 +268,7 @@ nonisolated enum FilmPipelineShaderSource {
     kernel void filmStage1Develop(
         texture2d<float, access::read> inTex [[texture(0)]],
         texture2d<float, access::write> outTex [[texture(1)]],
+        texture2d<float, access::read> depthTex [[texture(2)]],
         constant FilmUniforms& u [[buffer(0)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
@@ -242,7 +278,7 @@ nonisolated enum FilmPipelineShaderSource {
 
         float2 dimensions = float2(inTex.get_width(), inTex.get_height());
         float2 uv = float2(gid) / max(float2(1.0f), dimensions - 1.0f);
-        float3 rgb = lensOpticsRGB(inTex, uv, u);
+        float3 rgb = apertureOpticsRGB(inTex, depthTex, uv, u);
 
         if (u.flags3.w > 0.5f) {
             float3 display = linearToSRGB(rgb / (1.0f + rgb));
@@ -263,7 +299,7 @@ nonisolated enum FilmPipelineShaderSource {
                     if (ox == 0 && oy == 0) continue;
                     int2 sampleCoord = clamp(int2(gid) + int2(round(float2(ox, oy) * radius)), int2(0), maxCoord);
                     float2 sampleUV = float2(sampleCoord) / max(float2(1.0f), dimensions - 1.0f);
-                    float3 sampleRGB = exposedFilmRGB(lensOpticsRGB(inTex, sampleUV, u), u);
+                    float3 sampleRGB = exposedFilmRGB(apertureOpticsRGB(inTex, depthTex, sampleUV, u), u);
                     float luminance = dot(sampleRGB, float3(0.2126f, 0.7152f, 0.0722f));
                     float excess = max(0.0f, luminance - u.halationParams.x);
                     haloEnergy += excess / (1.0f + excess * 0.25f);

@@ -144,6 +144,13 @@ final class CameraController: NSObject {
         videoOutput.setSampleBufferDelegate(self, queue: videoQueue)
         if session.canAddOutput(videoOutput) {
             session.addOutput(videoOutput)
+            if let connection = videoOutput.connection(with: .video) {
+                let rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
+                let portraitAngle = rotationCoordinator.videoRotationAngleRelative(toDeviceOrientation: .portrait)
+                if connection.isVideoRotationAngleSupported(portraitAngle) {
+                    connection.videoRotationAngle = portraitAngle
+                }
+            }
         }
 
         session.commitConfiguration()
@@ -370,9 +377,10 @@ extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
         let extent = image.extent.integral
         guard extent.width > 0, extent.height > 0 else { return nil }
 
-        let width = 480
-        let height = max(1, Int((CGFloat(width) * extent.height / extent.width).rounded()))
-        let scale = CGFloat(width) / extent.width
+        let maxDimension: CGFloat = 480
+        let scale = maxDimension / max(extent.width, extent.height)
+        let width = max(1, Int((extent.width * scale).rounded()))
+        let height = max(1, Int((extent.height * scale).rounded()))
         let translated = image.transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
         let scaled = translated.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let bounds = CGRect(x: 0, y: 0, width: width, height: height)

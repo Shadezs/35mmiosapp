@@ -263,10 +263,13 @@ final class MetalFilmPipeline: @unchecked Sendable {
         let h = scene.height
         let inDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: w, height: h, mipmapped: false)
         inDesc.usage = [.shaderRead]
+        let depthDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: w, height: h, mipmapped: false)
+        depthDesc.usage = [.shaderRead]
         let outDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false)
         outDesc.usage = [.shaderWrite]
 
         guard let inTex = device.makeTexture(descriptor: inDesc),
+              let depthTex = device.makeTexture(descriptor: depthDesc),
               let outTex = device.makeTexture(descriptor: outDesc) else {
             return nil
         }
@@ -278,6 +281,20 @@ final class MetalFilmPipeline: @unchecked Sendable {
                     mipmapLevel: 0,
                     withBytes: base,
                     bytesPerRow: w * 4 * MemoryLayout<Float>.size
+                )
+            }
+        }
+
+        let depthValues = scene.depthMeters.count == w * h
+            ? scene.depthMeters
+            : [Float](repeating: settings.focusDistanceMeters, count: w * h)
+        depthValues.withUnsafeBytes { rawPtr in
+            if let base = rawPtr.baseAddress {
+                depthTex.replace(
+                    region: MTLRegionMake2D(0, 0, w, h),
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: w * MemoryLayout<Float>.size
                 )
             }
         }
@@ -300,6 +317,7 @@ final class MetalFilmPipeline: @unchecked Sendable {
         enc.setComputePipelineState(pipeline)
         enc.setTexture(inTex, index: 0)
         enc.setTexture(outTex, index: 1)
+        enc.setTexture(depthTex, index: 2)
         enc.setBytes(&uniforms, length: MemoryLayout<FilmUniforms>.stride, index: 0)
 
         let tgW = min(16, pipeline.threadExecutionWidth)
@@ -399,6 +417,15 @@ final class MetalFilmPipeline: @unchecked Sendable {
             }
         }
 
+        if toggles.apertureEffects && toggles.depthOfField && toggles != .rawLinearOnly {
+            opticalPixels = applyDepthOfField(
+                scene: scene,
+                pixels: opticalPixels,
+                lens: lens,
+                settings: settings
+            )
+        }
+
         let delta = PipelineMath.exposureDeltaStops(selected: settings, meteredEV100: meteredEV100)
         let gain = PipelineMath.linearExposureGain(deltaStops: delta)
         for index in 0..<count {
@@ -492,6 +519,52 @@ final class MetalFilmPipeline: @unchecked Sendable {
             }
         }
         return SyntheticSceneGenerator.makeCGImage(rgba8: bytes, width: width, height: height)
+    }
+
+    private func applyDepthOfField(
+        scene: SyntheticLinearScene,
+        pixels: [SIMD3<Float>],
+        lens: LensProfile,
+        settings: CameraSettings
+    ) -> [SIMD3<Float>] {
+        guard scene.depthMeters.count == scene.width * scene.height else { return pixels }
+        let width = scene.width
+        let height = scene.height
+        var softened = pixels
+        let focusMM = max(lens.minFocusDistanceM * 1_000, settings.focusDistanceMeters * 1_000)
+        let focalMM = lens.focalLengthMM
+        let aperture = max(1.0, settings.aperture)
+        let sensorPixelsPerMM = Float(width) / 36.0
+        let sampleCount = 8
+        let bladeCount = max(3, lens.bladeCount)
+        let polygonSector = 2 * Float.pi / Float(bladeCount)
+
+        for y in 0..<height {
+            for x in 0..<width {
+                let index = y * width + x
+                let depthMM = max(focalMM * 1.1, scene.depthMeters[index] * 1_000)
+                let circleOfConfusionMM = focalMM * focalMM * abs(depthMM - focusMM)
+                    / (aperture * max(1, focusMM - focalMM) * depthMM)
+                let radiusPixels = min(12, circleOfConfusionMM * sensorPixelsPerMM)
+                guard radiusPixels >= 0.75 else { continue }
+
+                let uv = SIMD2<Float>(
+                    Float(x) / Float(max(1, width - 1)),
+                    Float(y) / Float(max(1, height - 1))
+                )
+                var bokeh = SIMD3<Float>(repeating: 0)
+                for sample in 0..<sampleCount {
+                    let angle = (Float(sample) + 0.5) * (2 * Float.pi / Float(sampleCount))
+                    let localAngle = (angle + polygonSector * 0.5).truncatingRemainder(dividingBy: polygonSector) - polygonSector * 0.5
+                    let polygonRadius = cos(.pi / Float(bladeCount)) / max(0.25, cos(localAngle))
+                    let offset = SIMD2<Float>(cos(angle), sin(angle)) * (radiusPixels * polygonRadius)
+                    let sampleUV = uv + SIMD2<Float>(offset.x / Float(width), offset.y / Float(height))
+                    bokeh += samplePixels(pixels, width: width, height: height, uv: sampleUV)
+                }
+                softened[index] = bokeh / Float(sampleCount)
+            }
+        }
+        return softened
     }
 
     private func sampleScene(_ scene: SyntheticLinearScene, uv: SIMD2<Float>) -> SIMD3<Float> {

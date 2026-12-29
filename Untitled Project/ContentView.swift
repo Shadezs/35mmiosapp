@@ -235,7 +235,10 @@ private struct CameraViewfinderSection: View {
                 .padding(12)
                 .accessibilityHidden(true)
         }
-        .aspectRatio(3.0 / 2.0, contentMode: .fit)
+        .aspectRatio(
+            processedImage.map { CGFloat($0.width) / CGFloat($0.height) } ?? 3.0 / 2.0,
+            contentMode: .fit
+        )
         .clipShape(RoundedRectangle(cornerRadius: 7))
         .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.white.opacity(0.18), lineWidth: 1))
         .accessibilityLabel("Camera viewfinder")
