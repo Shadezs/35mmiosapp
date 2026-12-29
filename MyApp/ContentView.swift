@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import UIKit
 
@@ -12,13 +13,12 @@ struct ContentView: View {
     @State private var settings = CameraSettings()
     @State private var roll = FilmRoll(length: .twentyFour, filmID: "solis-400")
     @State private var simulatorScene = SyntheticSceneGenerator.makeTestScene(width: 480, height: 320)
+    @State private var simulatorPreviewImage: CGImage?
     @State private var isCapturing = false
     @State private var isDeveloping = false
     @State private var captureError: LocalizedStringResource?
 
-    private var selectedCamera: CameraBody { catalog.camera(id: selectedCameraID) }
     private var selectedLens: LensProfile { catalog.lens(id: selectedLensID) }
-    private var selectedFilm: FilmStock { catalog.film(id: selectedFilmID) }
     private var gearIsLocked: Bool { roll.hasStarted || roll.isDeveloped }
 
     var body: some View {
@@ -31,7 +31,7 @@ struct ContentView: View {
                     CameraViewfinderSection(
                         session: camera.session,
                         isSimulator: camera.isSimulator,
-                        simulatorImage: SyntheticSceneGenerator.makeSRGBPreviewImage(from: simulatorScene)
+                        simulatorImage: simulatorPreviewImage
                     )
 
                     GearSelectionSection(
@@ -48,7 +48,7 @@ struct ContentView: View {
                         }
                     )
 
-                    ExposureControlSection(settings: $settings, meteredEV100: camera.meteredEV100)
+                    ExposureControlSection(settings: $settings, lens: selectedLens, meteredEV100: camera.meteredEV100)
 
                     FilmTransportSection(
                         length: $rollLength,
@@ -82,6 +82,7 @@ struct ContentView: View {
         }
         .preferredColorScheme(.dark)
         .task {
+            simulatorPreviewImage = SyntheticSceneGenerator.makeSRGBPreviewImage(from: simulatorScene)
             await camera.requestAndStart()
             camera.applyHardwareSettings(settings, lens: selectedLens)
         }
@@ -92,6 +93,9 @@ struct ContentView: View {
         .onChange(of: selectedFilmID) { _, filmID in
             guard !gearIsLocked else { return }
             roll = FilmRoll(length: rollLength, filmID: filmID)
+        }
+        .onChange(of: selectedLensID) { _, lensID in
+            settings.clamp(to: catalog.lens(id: lensID))
         }
         .onChange(of: rollLength) { _, length in
             guard !gearIsLocked else { return }
@@ -273,6 +277,7 @@ private struct GearSelectionSection: View {
 
 private struct ExposureControlSection: View {
     @Binding var settings: CameraSettings
+    let lens: LensProfile
     let meteredEV100: Float
 
     var body: some View {
@@ -287,7 +292,7 @@ private struct ExposureControlSection: View {
             HStack(spacing: 8) {
                 Menu {
                     Picker("Aperture", selection: $settings.aperture) {
-                        ForEach(ExposureScale.apertures, id: \.self) { value in
+                        ForEach(ExposureScale.apertures.filter { $0 >= lens.maxAperture && $0 <= lens.minAperture }, id: \.self) { value in
                             Text(ExposureScale.formatAperture(value)).tag(value)
                         }
                     }
@@ -457,3 +462,39 @@ private struct SectionEyebrow: View {
 #Preview {
     ContentView()
 }
+struct CameraPreviewView: UIViewRepresentable {
+    let session: AVCaptureSession
+
+    func makeUIView(context: Context) -> CameraPreviewContainer {
+        let view = CameraPreviewContainer()
+        view.previewLayer.session = session
+        view.previewLayer.videoGravity = .resizeAspectFill
+        return view
+    }
+
+    func updateUIView(_ uiView: CameraPreviewContainer, context: Context) {
+        if uiView.previewLayer.session !== session {
+            uiView.previewLayer.session = session
+        }
+    }
+}
+
+final class CameraPreviewContainer: UIView {
+    let previewLayer = AVCaptureVideoPreviewLayer()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        layer.addSublayer(previewLayer)
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        layer.addSublayer(previewLayer)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        previewLayer.frame = bounds
+    }
+}
+
