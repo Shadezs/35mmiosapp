@@ -118,7 +118,8 @@ struct ContentView: View {
     }
 
     private func refreshPreview(scene: SyntheticLinearScene? = nil) {
-        let sourceScene = scene ?? (camera.isSimulator ? simulatorScene : camera.latestPreviewScene ?? simulatorScene)
+        let liveScene = camera.isSimulator ? nil : (scene ?? camera.latestPreviewScene)
+        let sourceScene = liveScene ?? simulatorScene
         previewRenderer.render(
             scene: sourceScene,
             film: catalog.film(id: selectedFilmID),
@@ -126,7 +127,10 @@ struct ContentView: View {
             settings: settings,
             toggles: .allOn,
             meteredEV100: camera.meteredEV100,
-            frameSeed: 17
+            frameSeed: 17,
+            motionVector: camera.latestMotionVector,
+            sourceFrameID: camera.previewFrameID,
+            hasLiveCameraFrame: liveScene != nil
         )
     }
 
@@ -520,14 +524,21 @@ private struct SectionEyebrow: View {
 #Preview {
     ContentView()
 }
+private struct TimedPreviewScene: Sendable {
+    let scene: SyntheticLinearScene
+    let timestamp: TimeInterval
+}
+
 private struct FilmPreviewRequest: Sendable {
     let scene: SyntheticLinearScene
+    let temporalScenes: [SyntheticLinearScene]
     let film: FilmStock
     let lens: LensProfile
     let settings: CameraSettings
     let toggles: EffectToggles
     let meteredEV100: Float
     let frameSeed: Float
+    let motionVector: SIMD2<Float>
 }
 
 @MainActor
@@ -536,6 +547,9 @@ private final class FilmPreviewRenderer {
     @ObservationIgnored private let pipeline = MetalFilmPipeline()
     @ObservationIgnored private var isRendering = false
     @ObservationIgnored private var pendingRequest: FilmPreviewRequest?
+    @ObservationIgnored private var recentPreviewScenes: [TimedPreviewScene] = []
+    @ObservationIgnored private var lastStoredFrameID: UInt64?
+    @ObservationIgnored private var lastStoredFrameTime: TimeInterval = 0
     private(set) var image: CGImage?
 
     func render(
@@ -545,16 +559,63 @@ private final class FilmPreviewRenderer {
         settings: CameraSettings,
         toggles: EffectToggles,
         meteredEV100: Float,
-        frameSeed: Float
+        frameSeed: Float,
+        motionVector: SIMD2<Float>,
+        sourceFrameID: UInt64,
+        hasLiveCameraFrame: Bool
     ) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if hasLiveCameraFrame {
+            if lastStoredFrameID != sourceFrameID, now - lastStoredFrameTime >= 0.1 {
+                let historyScene = SyntheticLinearScene(
+                    width: scene.width,
+                    height: scene.height,
+                    rgbaFloat32: scene.rgbaFloat32,
+                    depthMeters: []
+                )
+                recentPreviewScenes.append(TimedPreviewScene(scene: historyScene, timestamp: now))
+                recentPreviewScenes.removeAll { now - $0.timestamp > 1.0 }
+                if recentPreviewScenes.count > 10 {
+                    recentPreviewScenes.removeFirst(recentPreviewScenes.count - 10)
+                }
+                lastStoredFrameID = sourceFrameID
+                lastStoredFrameTime = now
+            }
+        } else {
+            recentPreviewScenes.removeAll(keepingCapacity: true)
+            lastStoredFrameID = nil
+            lastStoredFrameTime = 0
+        }
+
+        let eligibleHistory = hasLiveCameraFrame && settings.shutterSeconds >= 0.1
+            ? recentPreviewScenes.filter {
+                let age = now - $0.timestamp
+                return age >= 0 && age <= Double(settings.shutterSeconds)
+            }
+            : []
+        let historyLimit = min(5, max(1, Int(ceil(Double(settings.shutterSeconds) / 0.1))))
+        let temporalScenes: [SyntheticLinearScene]
+        if eligibleHistory.count <= historyLimit {
+            temporalScenes = eligibleHistory.map(\.scene)
+        } else if historyLimit == 1 {
+            temporalScenes = eligibleHistory.suffix(1).map(\.scene)
+        } else {
+            temporalScenes = (0..<historyLimit).map { index in
+                let sourceIndex = index * (eligibleHistory.count - 1) / (historyLimit - 1)
+                return eligibleHistory[sourceIndex].scene
+            }
+        }
+
         pendingRequest = FilmPreviewRequest(
             scene: scene,
+            temporalScenes: temporalScenes,
             film: film,
             lens: lens,
             settings: settings,
             toggles: toggles,
             meteredEV100: meteredEV100,
-            frameSeed: frameSeed
+            frameSeed: frameSeed,
+            motionVector: motionVector
         )
         renderPendingRequest()
     }
@@ -572,7 +633,9 @@ private final class FilmPreviewRenderer {
                 settings: request.settings,
                 toggles: request.toggles,
                 meteredEV100: request.meteredEV100,
-                frameSeed: request.frameSeed
+                frameSeed: request.frameSeed,
+                motionVector: request.motionVector,
+                temporalScenes: request.temporalScenes
             )
             await self?.finishRendering(renderedImage)
         }

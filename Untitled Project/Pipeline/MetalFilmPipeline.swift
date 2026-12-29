@@ -245,11 +245,21 @@ final class MetalFilmPipeline: @unchecked Sendable {
         toggles: EffectToggles,
         meteredEV100: Float,
         frameSeed: Float = 1.0,
-        motionVector: SIMD2<Float> = .zero
+        motionVector: SIMD2<Float> = .zero,
+        temporalScenes: [SyntheticLinearScene] = []
     ) -> CGImage? {
+        let shutterEffectsEnabled = toggles.shutterEffects && toggles.motionBlur && toggles != .rawLinearOnly
+        let integratedScene = shutterEffectsEnabled
+            ? integrateTemporalExposure(scene, priorScenes: temporalScenes, shutterSeconds: settings.shutterSeconds)
+            : scene
+        let rotationBlurVector = temporalScenes.count < 2 ? motionVector : .zero
+        let processedScene = shutterEffectsEnabled
+            ? applyMotionBlur(integratedScene, motionVector: rotationBlurVector, lens: lens, shutterSeconds: settings.shutterSeconds)
+            : integratedScene
+
         guard let device, let commandQueue, let pipeline = stage1Pipeline else {
             return renderCPUFallback(
-                scene: scene,
+                scene: processedScene,
                 film: film,
                 lens: lens,
                 settings: settings,
@@ -259,8 +269,8 @@ final class MetalFilmPipeline: @unchecked Sendable {
             )
         }
 
-        let w = scene.width
-        let h = scene.height
+        let w = processedScene.width
+        let h = processedScene.height
         let inDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: w, height: h, mipmapped: false)
         inDesc.usage = [.shaderRead]
         let depthDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: w, height: h, mipmapped: false)
@@ -274,7 +284,7 @@ final class MetalFilmPipeline: @unchecked Sendable {
             return nil
         }
 
-        scene.rgbaFloat32.withUnsafeBytes { rawPtr in
+        processedScene.rgbaFloat32.withUnsafeBytes { rawPtr in
             if let base = rawPtr.baseAddress {
                 inTex.replace(
                     region: MTLRegionMake2D(0, 0, w, h),
@@ -285,8 +295,8 @@ final class MetalFilmPipeline: @unchecked Sendable {
             }
         }
 
-        let depthValues = scene.depthMeters.count == w * h
-            ? scene.depthMeters
+        let depthValues = processedScene.depthMeters.count == w * h
+            ? processedScene.depthMeters
             : [Float](repeating: settings.focusDistanceMeters, count: w * h)
         depthValues.withUnsafeBytes { rawPtr in
             if let base = rawPtr.baseAddress {
@@ -336,6 +346,92 @@ final class MetalFilmPipeline: @unchecked Sendable {
             }
         }
         return SyntheticSceneGenerator.makeCGImage(rgba8: outBytes, width: w, height: h)
+    }
+
+    private func integrateTemporalExposure(
+        _ scene: SyntheticLinearScene,
+        priorScenes: [SyntheticLinearScene],
+        shutterSeconds: Float
+    ) -> SyntheticLinearScene {
+        guard shutterSeconds >= 0.1 else { return scene }
+        let history = priorScenes.filter {
+            $0.width == scene.width && $0.height == scene.height && $0.rgbaFloat32.count == scene.rgbaFloat32.count
+        }
+        guard !history.isEmpty else { return scene }
+
+        let samples = history + [scene]
+        let divisor = Float(samples.count)
+        var pixels = scene.rgbaFloat32
+        for index in stride(from: 0, to: pixels.count, by: 4) {
+            var red: Float = 0
+            var green: Float = 0
+            var blue: Float = 0
+            for sample in samples {
+                red += sample.rgbaFloat32[index]
+                green += sample.rgbaFloat32[index + 1]
+                blue += sample.rgbaFloat32[index + 2]
+            }
+            pixels[index] = red / divisor
+            pixels[index + 1] = green / divisor
+            pixels[index + 2] = blue / divisor
+        }
+
+        return SyntheticLinearScene(
+            width: scene.width,
+            height: scene.height,
+            rgbaFloat32: pixels,
+            depthMeters: scene.depthMeters
+        )
+    }
+
+    private func applyMotionBlur(
+        _ scene: SyntheticLinearScene,
+        motionVector: SIMD2<Float>,
+        lens: LensProfile,
+        shutterSeconds: Float
+    ) -> SyntheticLinearScene {
+        guard shutterSeconds > 1.0 / 120.0,
+              motionVector.x.isFinite,
+              motionVector.y.isFinite else { return scene }
+
+        let focalLength = max(1, lens.focalLengthMM)
+        let maxTravelUV: Float = 0.08
+        let travel = SIMD2<Float>(
+            max(-maxTravelUV, min(maxTravelUV, motionVector.x * shutterSeconds * focalLength / 36)),
+            max(-maxTravelUV, min(maxTravelUV, motionVector.y * shutterSeconds * focalLength / 24))
+        )
+        let pixelTravel = simd_length(SIMD2<Float>(travel.x * Float(scene.width), travel.y * Float(scene.height)))
+        guard pixelTravel >= 0.75 else { return scene }
+
+        var sampleCount = min(15, max(3, Int(ceil(pixelTravel / 4)) + 1))
+        if sampleCount.isMultiple(of: 2) { sampleCount += 1 }
+        var pixels = scene.rgbaFloat32
+
+        for y in 0..<scene.height {
+            for x in 0..<scene.width {
+                let uv = SIMD2<Float>(
+                    Float(x) / Float(max(1, scene.width - 1)),
+                    Float(y) / Float(max(1, scene.height - 1))
+                )
+                var accumulated = SIMD3<Float>(repeating: 0)
+                for sample in 0..<sampleCount {
+                    let time = Float(sample) / Float(sampleCount - 1) - 0.5
+                    accumulated += sampleScene(scene, uv: uv + travel * time)
+                }
+                let index = (y * scene.width + x) * 4
+                let rgb = accumulated / Float(sampleCount)
+                pixels[index] = rgb.x
+                pixels[index + 1] = rgb.y
+                pixels[index + 2] = rgb.z
+            }
+        }
+
+        return SyntheticLinearScene(
+            width: scene.width,
+            height: scene.height,
+            rgbaFloat32: pixels,
+            depthMeters: scene.depthMeters
+        )
     }
 
     private func renderCPUFallback(
@@ -417,13 +513,23 @@ final class MetalFilmPipeline: @unchecked Sendable {
             }
         }
 
-        if toggles.apertureEffects && toggles.depthOfField && toggles != .rawLinearOnly {
-            opticalPixels = applyDepthOfField(
-                scene: scene,
-                pixels: opticalPixels,
-                lens: lens,
-                settings: settings
-            )
+        if toggles.apertureEffects && toggles != .rawLinearOnly {
+            if toggles.depthOfField {
+                opticalPixels = applyDepthOfField(
+                    scene: scene,
+                    pixels: opticalPixels,
+                    lens: lens,
+                    settings: settings
+                )
+            }
+            if toggles.starbursts {
+                opticalPixels = applyStarbursts(
+                    scene: scene,
+                    pixels: opticalPixels,
+                    lens: lens,
+                    settings: settings
+                )
+            }
         }
 
         let delta = PipelineMath.exposureDeltaStops(selected: settings, meteredEV100: meteredEV100)
@@ -565,6 +671,52 @@ final class MetalFilmPipeline: @unchecked Sendable {
             }
         }
         return softened
+    }
+
+    private func applyStarbursts(
+        scene: SyntheticLinearScene,
+        pixels: [SIMD3<Float>],
+        lens: LensProfile,
+        settings: CameraSettings
+    ) -> [SIMD3<Float>] {
+        let strength = PipelineMath.starburstStrength(aperture: settings.aperture)
+        guard strength > 0 else { return pixels }
+
+        let bladeCount = max(5, lens.bladeCount)
+        let spikeCount = PipelineMath.starburstSpikeCount(bladeCount: bladeCount)
+        let lineCount = min(spikeCount / 2, 4)
+        let threshold = max(0.25, lens.bloomThreshold * 0.35)
+        let distances: [Float] = [4, 10, 16, 22, 28, 34]
+        var streaked = pixels
+
+        for y in 0..<scene.height {
+            for x in 0..<scene.width {
+                let index = y * scene.width + x
+                let uv = SIMD2<Float>(
+                    Float(x) / Float(max(1, scene.width - 1)),
+                    Float(y) / Float(max(1, scene.height - 1))
+                )
+                var streakColor = SIMD3<Float>(repeating: 0)
+
+                for line in 0..<lineCount {
+                    let angle = Float.pi * Float(line) / Float(lineCount) + Float.pi / (2 * Float(bladeCount))
+                    let direction = SIMD2<Float>(cos(angle), sin(angle))
+                    for distance in distances {
+                        for side: Float in [-1, 1] {
+                            let sampleUV = uv + direction * (distance * side)
+                                / SIMD2<Float>(Float(scene.width), Float(scene.height))
+                            let sample = sampleScene(scene, uv: sampleUV)
+                            let luminance = PipelineMath.luminance(sample)
+                            let excess = max(0, luminance - threshold)
+                            streakColor += sample * (excess / max(0.001, luminance))
+                                / (1 + distance * 0.045)
+                        }
+                    }
+                }
+                streaked[index] += streakColor * (strength * 0.25)
+            }
+        }
+        return streaked
     }
 
     private func sampleScene(_ scene: SyntheticLinearScene, uv: SIMD2<Float>) -> SIMD3<Float> {

@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import CoreImage
+import CoreMotion
 import Combine
 #if canImport(UIKit)
 import UIKit
@@ -32,8 +33,11 @@ final class CameraController: NSObject {
     var statusMessage: LocalizedStringResource = "Ready"
     var meteredEV100: Float = 9.8
     var previewFrameID: UInt64 = 0
+    /// Estimated horizontal and vertical camera rotation rates in radians per second.
+    var latestMotionVector: SIMD2<Float> = .zero
     @ObservationIgnored private(set) var latestPreviewScene: SyntheticLinearScene?
 
+    @ObservationIgnored private let motionManager = CMMotionManager()
     @ObservationIgnored private let sessionQueue = DispatchQueue(label: "com.halideroll.camera.session")
     @ObservationIgnored private let photoOutput = AVCapturePhotoOutput()
     @ObservationIgnored private let videoOutput = AVCaptureVideoDataOutput()
@@ -91,6 +95,7 @@ final class CameraController: NSObject {
                 }
                 Task { @MainActor in
                     self.isRunning = self.session.isRunning
+                    self.startMotionUpdates()
                     continuation.resume()
                 }
             }
@@ -98,6 +103,8 @@ final class CameraController: NSObject {
     }
 
     func stop() {
+        motionManager.stopDeviceMotionUpdates()
+        latestMotionVector = .zero
         guard !isSimulator else { return }
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -107,6 +114,19 @@ final class CameraController: NSObject {
             Task { @MainActor in
                 self.isRunning = false
             }
+        }
+    }
+
+    private func startMotionUpdates() {
+        guard motionManager.isDeviceMotionAvailable, !motionManager.isDeviceMotionActive else { return }
+        motionManager.deviceMotionUpdateInterval = 1.0 / 60.0
+        motionManager.startDeviceMotionUpdates(to: .main) { [weak self] motion, error in
+            if let error {
+                NSLog("Device motion updates failed: %@", error.localizedDescription)
+                return
+            }
+            guard let rate = motion?.rotationRate else { return }
+            self?.latestMotionVector = SIMD2<Float>(Float(rate.y), Float(-rate.x))
         }
     }
 

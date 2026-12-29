@@ -173,32 +173,67 @@ nonisolated enum FilmPipelineShaderSource {
         constant FilmUniforms& u
     ) {
         float3 rgb = lensOpticsRGB(source, uv, u);
-        if (u.flags1.y <= 0.5f) return rgb;
+        uint2 size = uint2(source.get_width(), source.get_height());
+        int bladeCount = int(clamp(u.apertureParams.z, 3.0f, 12.0f));
+
+        if (u.flags1.y > 0.5f) {
+            uint2 depthCoordinate = uint2(clamp(uv, 0.0f, 1.0f) * float2(max(uint2(1), size) - 1));
+            float depthM = max(u.apertureParams.x * 0.0011f, depthMap.read(depthCoordinate).r);
+            float focalMM = max(1.0f, u.apertureParams.x);
+            float focusMM = max(focalMM * 1.1f, u.apertureParams.y * 1000.0f);
+            float depthMM = depthM * 1000.0f;
+            float aperture = max(1.0f, u.lensVignette.z);
+            float cocMM = focalMM * focalMM * abs(depthMM - focusMM)
+                / (aperture * max(1.0f, focusMM - focalMM) * depthMM);
+            float radiusPixels = min(12.0f, cocMM * float(source.get_width()) / 36.0f);
+            if (radiusPixels >= 0.75f) {
+                float sector = 6.28318530718f / float(bladeCount);
+                float3 bokeh = float3(0.0f);
+                for (int sampleIndex = 0; sampleIndex < 8; ++sampleIndex) {
+                    float angle = (float(sampleIndex) + 0.5f) * (6.28318530718f / 8.0f);
+                    float localAngle = fmod(angle + sector * 0.5f, sector) - sector * 0.5f;
+                    float polygonRadius = cos(3.14159265359f / float(bladeCount)) / max(0.25f, cos(localAngle));
+                    float2 pixelOffset = float2(cos(angle), sin(angle)) * (radiusPixels * polygonRadius);
+                    float2 sampleUV = uv + pixelOffset / float2(size);
+                    bokeh += sampleLensRGB(source, sampleUV, u);
+                }
+                rgb = bokeh / 8.0f;
+            }
+        }
+
+        return max(float3(0.0f), rgb);
+    }
+
+    static inline float3 starburstRGB(
+        texture2d<float, access::read> source,
+        float2 uv,
+        float3 rgb,
+        constant FilmUniforms& u
+    ) {
+        if (u.flags1.z <= 0.5f || u.apertureParams.w <= 0.0f) return rgb;
 
         uint2 size = uint2(source.get_width(), source.get_height());
-        uint2 depthCoordinate = uint2(clamp(uv, 0.0f, 1.0f) * float2(max(uint2(1), size) - 1));
-        float depthM = max(u.apertureParams.x * 0.0011f, depthMap.read(depthCoordinate).r);
-        float focalMM = max(1.0f, u.apertureParams.x);
-        float focusMM = max(focalMM * 1.1f, u.apertureParams.y * 1000.0f);
-        float depthMM = depthM * 1000.0f;
-        float aperture = max(1.0f, u.lensVignette.z);
-        float cocMM = focalMM * focalMM * abs(depthMM - focusMM)
-            / (aperture * max(1.0f, focusMM - focalMM) * depthMM);
-        float radiusPixels = min(12.0f, cocMM * float(source.get_width()) / 36.0f);
-        if (radiusPixels < 0.75f) return rgb;
-
         int bladeCount = int(clamp(u.apertureParams.z, 3.0f, 12.0f));
-        float sector = 6.28318530718f / float(bladeCount);
-        float3 bokeh = float3(0.0f);
-        for (int sampleIndex = 0; sampleIndex < 8; ++sampleIndex) {
-            float angle = (float(sampleIndex) + 0.5f) * (6.28318530718f / 8.0f);
-            float localAngle = fmod(angle + sector * 0.5f, sector) - sector * 0.5f;
-            float polygonRadius = cos(3.14159265359f / float(bladeCount)) / max(0.25f, cos(localAngle));
-            float2 pixelOffset = float2(cos(angle), sin(angle)) * (radiusPixels * polygonRadius);
-            float2 sampleUV = uv + pixelOffset / float2(size);
-            bokeh += sampleLensRGB(source, sampleUV, u);
+        int spikeCount = (bladeCount % 2 == 0) ? bladeCount : bladeCount * 2;
+        int lineCount = min(spikeCount / 2, 4);
+        float threshold = max(0.25f, u.lensBloom.y * 0.35f);
+        float3 streakColor = float3(0.0f);
+        for (int line = 0; line < lineCount; ++line) {
+            float angle = 3.14159265359f * float(line) / float(lineCount)
+                + 3.14159265359f / (2.0f * float(bladeCount));
+            float2 direction = float2(cos(angle), sin(angle));
+            for (int sampleIndex = 0; sampleIndex < 6; ++sampleIndex) {
+                float distance = 4.0f + 6.0f * float(sampleIndex);
+                for (int side = -1; side <= 1; side += 2) {
+                    float2 sampleUV = uv + direction * (distance * float(side)) / float2(size);
+                    float3 sampleRGB = sampleBilinear(source, sampleUV);
+                    float luminance = dot(sampleRGB, float3(0.2126f, 0.7152f, 0.0722f));
+                    float excess = max(0.0f, luminance - threshold);
+                    streakColor += sampleRGB * (excess / max(0.001f, luminance)) / (1.0f + distance * 0.045f);
+                }
+            }
         }
-        return bokeh / 8.0f;
+        return max(float3(0.0f), rgb + streakColor * (u.apertureParams.w * 0.25f));
     }
 
     static inline float3 exposedFilmRGB(float3 source, constant FilmUniforms& u) {
@@ -279,6 +314,7 @@ nonisolated enum FilmPipelineShaderSource {
         float2 dimensions = float2(inTex.get_width(), inTex.get_height());
         float2 uv = float2(gid) / max(float2(1.0f), dimensions - 1.0f);
         float3 rgb = apertureOpticsRGB(inTex, depthTex, uv, u);
+        rgb = starburstRGB(inTex, uv, rgb, u);
 
         if (u.flags3.w > 0.5f) {
             float3 display = linearToSRGB(rgb / (1.0f + rgb));
