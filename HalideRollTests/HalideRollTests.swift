@@ -1,4 +1,5 @@
 import Testing
+import CoreGraphics
 import Foundation
 import simd
 @testable import MyApp
@@ -126,6 +127,11 @@ struct HalideRollTests {
         #expect(vCenter == 1.0)
         #expect(vCornerOpen < vCornerStopped)
 
+        let barrelScale = PipelineMath.distortionScale(r2: 1.0, k1: -0.055, k2: 0.014)
+        let caScales = PipelineMath.lateralCAScales(amount: 0.004)
+        #expect(barrelScale < 1.0)
+        #expect(caScales.x > 1.0 && caScales.z < 1.0)
+
         let cocInFocus = PipelineMath.circleOfConfusion(pixelDepthMeters: 2.0, focusDistanceMeters: 2.0, focalLengthMM: 50, aperture: 1.4)
         let cocWide = PipelineMath.circleOfConfusion(pixelDepthMeters: 8.0, focusDistanceMeters: 2.0, focalLengthMM: 50, aperture: 1.4)
         let cocStopped = PipelineMath.circleOfConfusion(pixelDepthMeters: 8.0, focusDistanceMeters: 2.0, focalLengthMM: 50, aperture: 16.0)
@@ -137,6 +143,61 @@ struct HalideRollTests {
         #expect(PipelineMath.starburstStrength(aperture: 1.4) == 0.0)
         #expect(PipelineMath.starburstStrength(aperture: 16.0) == 1.0)
     }
+
+    @Test func rollHidesFramesUntilFullAndDeveloped() throws {
+        var roll = FilmRoll(length: .twentyFour, filmID: "solis-400")
+        let renderedPixel = try #require(
+            SyntheticSceneGenerator.makeCGImage(rgba8: [120, 90, 60, 255], width: 1, height: 1)
+        )
+
+        #expect(roll.remainingFrames == 24)
+        let earlyDevelopmentSucceeded = roll.develop { _ in renderedPixel }
+        #expect(!earlyDevelopmentSucceeded)
+        #expect(!roll.isDeveloped)
+
+        let catalog = GearCatalog.shared
+        let scene = SyntheticLinearScene(
+            width: 1,
+            height: 1,
+            rgbaFloat32: [0.18, 0.18, 0.18, 1.0],
+            depthMeters: [2.0]
+        )
+        let testLens = catalog.lens(id: "luminar-35")
+        for _ in 0..<24 {
+            let appended = roll.append(
+                scene: scene,
+                settings: CameraSettings(),
+                lens: testLens,
+                meteredEV100: 9.8
+            )
+            #expect(appended)
+        }
+        #expect(roll.isFull)
+        #expect(roll.frameCount == 24)
+        let appendPastCapacity = roll.append(
+            scene: scene,
+            settings: CameraSettings(),
+            lens: testLens,
+            meteredEV100: 9.8
+        )
+        #expect(!appendPastCapacity)
+        let failedDevelopment = roll.develop { _ in nil }
+        #expect(!failedDevelopment)
+        #expect(!roll.isDeveloped)
+
+        let developmentSucceeded = roll.develop { _ in renderedPixel }
+        #expect(developmentSucceeded)
+        #expect(roll.isDeveloped)
+        #expect(roll.developedFrames?.count == 24)
+        let appendAfterDevelopment = roll.append(
+            scene: scene,
+            settings: CameraSettings(),
+            lens: testLens,
+            meteredEV100: 9.8
+        )
+        #expect(!appendAfterDevelopment)
+    }
 }
+
 
 private final class BundleAnchor {}

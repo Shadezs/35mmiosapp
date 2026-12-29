@@ -14,10 +14,12 @@ struct ContentView: View {
     @State private var roll = FilmRoll(length: .twentyFour, filmID: "solis-400")
     @State private var simulatorScene = SyntheticSceneGenerator.makeTestScene(width: 480, height: 320)
     @State private var simulatorPreviewImage: CGImage?
+    @State private var previewRenderer = FilmPreviewRenderer()
     @State private var isCapturing = false
     @State private var isDeveloping = false
     @State private var captureError: LocalizedStringResource?
 
+    private var selectedCamera: CameraBody { catalog.camera(id: selectedCameraID) }
     private var selectedLens: LensProfile { catalog.lens(id: selectedLensID) }
     private var gearIsLocked: Bool { roll.hasStarted || roll.isDeveloped }
 
@@ -31,7 +33,9 @@ struct ContentView: View {
                     CameraViewfinderSection(
                         session: camera.session,
                         isSimulator: camera.isSimulator,
-                        simulatorImage: simulatorPreviewImage
+                        processedImage: previewRenderer.image,
+                        simulatorImage: simulatorPreviewImage,
+                        viewfinderCoverage: selectedCamera.viewfinderCoverage
                     )
 
                     GearSelectionSection(
@@ -85,22 +89,45 @@ struct ContentView: View {
             simulatorPreviewImage = SyntheticSceneGenerator.makeSRGBPreviewImage(from: simulatorScene)
             await camera.requestAndStart()
             camera.applyHardwareSettings(settings, lens: selectedLens)
+            refreshPreview()
         }
         .onDisappear { camera.stop() }
         .onChange(of: settings) { _, newSettings in
             camera.applyHardwareSettings(newSettings, lens: selectedLens)
+            refreshPreview()
+        }
+        .onChange(of: selectedCameraID) { _, _ in
+            refreshPreview()
         }
         .onChange(of: selectedFilmID) { _, filmID in
             guard !gearIsLocked else { return }
             roll = FilmRoll(length: rollLength, filmID: filmID)
+            refreshPreview()
         }
         .onChange(of: selectedLensID) { _, lensID in
             settings.clamp(to: catalog.lens(id: lensID))
+            refreshPreview()
+        }
+        .onChange(of: camera.previewFrameID) { _, _ in
+            refreshPreview(scene: camera.latestPreviewScene)
         }
         .onChange(of: rollLength) { _, length in
             guard !gearIsLocked else { return }
             roll = FilmRoll(length: length, filmID: selectedFilmID)
         }
+    }
+
+    private func refreshPreview(scene: SyntheticLinearScene? = nil) {
+        let sourceScene = scene ?? (camera.isSimulator ? simulatorScene : camera.latestPreviewScene ?? simulatorScene)
+        previewRenderer.render(
+            scene: sourceScene,
+            film: catalog.film(id: selectedFilmID),
+            lens: selectedLens,
+            settings: settings,
+            toggles: .allOn,
+            meteredEV100: camera.meteredEV100,
+            frameSeed: 17
+        )
     }
 
     private func captureFrame() async {
@@ -145,7 +172,8 @@ struct ContentView: View {
                 lens: frame.lens,
                 settings: frame.settings,
                 toggles: .allOn,
-                meteredEV100: frame.meteredEV100
+                meteredEV100: frame.meteredEV100,
+                frameSeed: frame.grainSeed
             )
         }
         if !succeeded {
@@ -180,12 +208,18 @@ private struct CameraHeaderView: View {
 private struct CameraViewfinderSection: View {
     let session: AVCaptureSession
     let isSimulator: Bool
+    let processedImage: CGImage?
     let simulatorImage: CGImage?
+    let viewfinderCoverage: Double
 
     var body: some View {
         ZStack {
             Color.black
-            if isSimulator, let simulatorImage {
+            if let processedImage {
+                Image(decorative: processedImage, scale: 1)
+                    .resizable()
+                    .scaledToFill()
+            } else if isSimulator, let simulatorImage {
                 Image(decorative: simulatorImage, scale: 1)
                     .resizable()
                     .scaledToFill()
@@ -194,6 +228,10 @@ private struct CameraViewfinderSection: View {
             }
             ViewfinderGrid()
                 .stroke(.white.opacity(0.25), lineWidth: 0.6)
+                .padding(12)
+                .accessibilityHidden(true)
+            ViewfinderCoverageGuide(coverage: viewfinderCoverage)
+                .stroke(.white.opacity(0.6), style: StrokeStyle(lineWidth: 0.8, dash: [5, 4]))
                 .padding(12)
                 .accessibilityHidden(true)
         }
@@ -214,6 +252,17 @@ private struct ViewfinderGrid: Shape {
             path.addLine(to: CGPoint(x: rect.width, y: rect.height * fraction))
         }
         return path
+    }
+}
+
+private struct ViewfinderCoverageGuide: Shape {
+    let coverage: Double
+
+    func path(in rect: CGRect) -> Path {
+        let scale = CGFloat(min(1, max(0, coverage)))
+        let size = CGSize(width: rect.width * scale, height: rect.height * scale)
+        let origin = CGPoint(x: (rect.width - size.width) / 2, y: (rect.height - size.height) / 2)
+        return Path(roundedRect: CGRect(origin: origin, size: size), cornerRadius: 2)
     }
 }
 
@@ -271,6 +320,12 @@ private struct GearSelectionSection: View {
                 }
             }
             .disabled(isLocked)
+            if isLocked {
+                Text("Gear is locked after the first exposure. Develop this roll, then load a new one to change equipment.", comment: "Explanation shown when the camera, lens, and film selectors are disabled after a roll has started.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }
@@ -462,6 +517,73 @@ private struct SectionEyebrow: View {
 #Preview {
     ContentView()
 }
+private struct FilmPreviewRequest: Sendable {
+    let scene: SyntheticLinearScene
+    let film: FilmStock
+    let lens: LensProfile
+    let settings: CameraSettings
+    let toggles: EffectToggles
+    let meteredEV100: Float
+    let frameSeed: Float
+}
+
+@MainActor
+@Observable
+private final class FilmPreviewRenderer {
+    @ObservationIgnored private let pipeline = MetalFilmPipeline()
+    @ObservationIgnored private var isRendering = false
+    @ObservationIgnored private var pendingRequest: FilmPreviewRequest?
+    private(set) var image: CGImage?
+
+    func render(
+        scene: SyntheticLinearScene,
+        film: FilmStock,
+        lens: LensProfile,
+        settings: CameraSettings,
+        toggles: EffectToggles,
+        meteredEV100: Float,
+        frameSeed: Float
+    ) {
+        pendingRequest = FilmPreviewRequest(
+            scene: scene,
+            film: film,
+            lens: lens,
+            settings: settings,
+            toggles: toggles,
+            meteredEV100: meteredEV100,
+            frameSeed: frameSeed
+        )
+        renderPendingRequest()
+    }
+
+    private func renderPendingRequest() {
+        guard !isRendering, let request = pendingRequest else { return }
+        pendingRequest = nil
+        isRendering = true
+        let pipeline = pipeline
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let renderedImage = pipeline.render(
+                scene: request.scene,
+                film: request.film,
+                lens: request.lens,
+                settings: request.settings,
+                toggles: request.toggles,
+                meteredEV100: request.meteredEV100,
+                frameSeed: request.frameSeed
+            )
+            await self?.finishRendering(renderedImage)
+        }
+    }
+
+    private func finishRendering(_ renderedImage: CGImage?) {
+        if pendingRequest == nil {
+            image = renderedImage
+        }
+        isRendering = false
+        renderPendingRequest()
+    }
+}
+
 struct CameraPreviewView: UIViewRepresentable {
     let session: AVCaptureSession
 

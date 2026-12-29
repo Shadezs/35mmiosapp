@@ -1,6 +1,6 @@
 # Halide Roll Implementation Status
 
-Last updated: 2026-12-29 (halation and grain rendering stage)
+Last updated: 2026-12-29 (preview performance pass)
 
 ## Implemented in this pass
 
@@ -14,18 +14,22 @@ Last updated: 2026-12-29 (halation and grain rendering stage)
 - Added linear-light halation from neighboring highlight energy after exposure/spectral response and before film curves, with per-stock threshold, radius, tint, and strength.
 - Added deterministic, frame-seeded density-dependent grain after film response/crosstalk and before scan inversion, with ISO scaling, stock density envelope, size, color variation, and monochrome grain behavior.
 - Implemented matching halation and grain passes in the CPU fallback and connected a distinct grain seed to each latent exposure.
+- Wired JSON lens profiles into lens rendering in both the Metal shader and CPU fallback: focal-length framing relative to 35mm, Brown-Conrady radial distortion, lateral red/blue separation, aperture-dependent edge softness, normalized corner vignetting, highlight bloom, tinted ghost flare, and coating warmth.
+- Extended lens math coverage with assertions for distortion direction and chromatic channel separation.
+- Fixed preview routing: Simulator no longer shows a one-time unprocessed synthetic image, and device viewfinder frames no longer bypass the film pipeline. Both preview sources now render through selected film, lens, and exposure settings; device previews are rendered at up to 24 fps and intermediate render requests coalesce to the latest frame. Meter-driven SwiftUI updates are capped at 4 Hz. Focal length controls a 35mm-reference crop, and camera-body viewfinder coverage is shown with a body-specific frame guide.
+- Added an explanation when body/lens/film controls are locked after the first exposure, directing users to develop and load a new roll before changing equipment.
 
 ## Current limitations / follow-up work
 
-1. Runtime verification is unresolved. DeviceInteraction previously showed the app UI and then later reported it as crashed with SpringBoard visible. Available console output had no decisive crash stack; investigate launch/runtime logs before claiming camera capture works.
-2. Halation and grain are implemented in the Metal shader source, but this build does not verify runtime Metal shader compilation or output. The CPU fallback was updated but also remains unexecuted in this pass.
-3. Lens distortion/softness/vignetting/CA/flare, depth-of-field/bokeh, and shutter motion effects are represented by parameters/math but are not yet executed by the GPU shader.
+1. Simulator verification confirms selectors work on a fresh roll: 85mm visibly tightens framing, Graphite changes the preview to monochrome/grainier, and body changes select their default lens and alter the viewfinder coverage guide. After one exposure, gear locks and the explanation is visible. UI interactions responded promptly after throttling. The Simulator's synthetic preview is static; live-frame cadence and camera capture still need iPhone verification. Earlier device interaction reported a crash with SpringBoard visible.
+2. Xcode builds successfully; the runtime shader rendered with Metal available. A 35mm-versus-85mm render comparison showed substantial pixel differences. Preview uses processed 480-pixel frames at up to 24 fps. An 8-second Time Profiler run on the idle Simulator captured only 16 ms of app CPU activity, so it did not characterize live camera performance.
+3. Depth-of-field/bokeh, aperture starbursts, shutter motion blur, and multi-frame slow shutter effects are still not executed by the renderer.
 4. Add a debug screen for effect toggles and rendering-behavior coverage.
-4. Add manual focus UI and depth-map decoding/DoF processing; current device decode uses a flat fallback depth map.
-5. Add shutter audio and winding behavior. Haptics are present; shutter sound is not.
-6. The developed gallery and latent roll are in memory only. Add persistence/export and a dedicated roll/gallery flow.
-7. Investigate the HalideRollTests host/link configuration. `BuildProject(buildForTesting: true)` succeeded on the iPhone 17 Simulator, but `RunAllTests` failed while linking with undefined symbols for MyApp module types/functions, before any test assertions ran. Further test runs were skipped per request.
-8. Validate real-device Bayer RAW availability, camera permission flow, exposure controls, depth delivery, memory use for 36-frame rolls, and image orientation on iPhone hardware.
+5. Add manual focus UI and depth-map decoding/DoF processing; current device decode uses a flat fallback depth map.
+6. Add shutter audio and winding behavior. Haptics are present; shutter sound is not.
+7. The developed gallery and latent roll are in memory only. Add persistence/export and a dedicated roll/gallery flow.
+8. Investigate the HalideRollTests host/link configuration. `BuildProject(buildForTesting: true)` succeeded on the iPhone 17 Simulator, but `RunAllTests` previously failed while linking with undefined symbols for MyApp module types/functions, before assertions ran. Tests were not run in this pass.
+9. Validate RAW availability, camera permission flow, exposure controls, depth delivery, 36-frame memory use, image orientation, and lens effect quality on iPhone hardware.
 
 ## Relevant files
 

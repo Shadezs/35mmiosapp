@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 nonisolated enum ExposureScale {
@@ -33,7 +34,7 @@ nonisolated enum ExposureScale {
 
 nonisolated struct CameraSettings: Codable, Hashable, Sendable {
     var aperture: Float = 2.8
-    var shutterSeconds: Float = 1.0 / 125.0
+    var shutterSeconds: Float = 1.0 / 500.0
     var iso: Int = 400
     var focusDistanceMeters: Float = 2.0
     var manualFocusEnabled: Bool = false
@@ -97,3 +98,89 @@ nonisolated struct EffectToggles: Codable, Hashable, Sendable {
         developmentAndScan: false
     )
 }
+nonisolated enum RollLength: Int, CaseIterable, Identifiable, Sendable {
+    case twentyFour = 24
+    case thirtySix = 36
+
+    var id: Int { rawValue }
+}
+
+nonisolated struct LatentFilmFrame: Identifiable {
+    let id: UUID
+    let scene: SyntheticLinearScene
+    let settings: CameraSettings
+    let lens: LensProfile
+    let meteredEV100: Float
+    let grainSeed: Float
+
+    init(
+        id: UUID = UUID(),
+        scene: SyntheticLinearScene,
+        settings: CameraSettings,
+        lens: LensProfile,
+        meteredEV100: Float,
+        grainSeed: Float = Float.random(in: 1...1_000_000)
+    ) {
+        self.id = id
+        self.scene = scene
+        self.settings = settings
+        self.lens = lens
+        self.meteredEV100 = meteredEV100
+        self.grainSeed = grainSeed
+    }
+}
+
+struct DevelopedFilmFrame: Identifiable {
+    let id: UUID
+    let image: CGImage
+    let frameNumber: Int
+}
+
+struct FilmRoll {
+    let length: RollLength
+    let filmID: String
+    private(set) var latentFrames: [LatentFilmFrame] = []
+    private(set) var developedFrames: [DevelopedFilmFrame]?
+
+    var frameCount: Int { latentFrames.count }
+    var remainingFrames: Int { max(0, length.rawValue - frameCount) }
+    var isFull: Bool { remainingFrames == 0 }
+    var isDeveloped: Bool { developedFrames != nil }
+    var hasStarted: Bool { frameCount > 0 }
+    var canExpose: Bool { !isFull && !isDeveloped }
+
+    mutating func append(_ frame: LatentFilmFrame) -> Bool {
+        guard canExpose else { return false }
+        latentFrames.append(frame)
+        return true
+    }
+
+    mutating func append(
+        scene: SyntheticLinearScene,
+        settings: CameraSettings,
+        lens: LensProfile,
+        meteredEV100: Float
+    ) -> Bool {
+        append(LatentFilmFrame(
+            scene: scene,
+            settings: settings,
+            lens: lens,
+            meteredEV100: meteredEV100
+        ))
+    }
+
+    mutating func develop(render: (LatentFilmFrame) -> CGImage?) -> Bool {
+        guard isFull, !isDeveloped else { return false }
+
+        var renderedFrames: [DevelopedFilmFrame] = []
+        renderedFrames.reserveCapacity(latentFrames.count)
+        for (index, frame) in latentFrames.enumerated() {
+            guard let image = render(frame) else { return false }
+            renderedFrames.append(DevelopedFilmFrame(id: frame.id, image: image, frameNumber: index + 1))
+        }
+
+        developedFrames = renderedFrames
+        return true
+    }
+}
+

@@ -1,0 +1,567 @@
+import Foundation
+import Metal
+import CoreImage
+import CoreGraphics
+import simd
+
+struct FilmCurveGPU {
+    var dMin: Float
+    var dMax: Float
+    var gamma: Float
+    var toe: Float
+    var shoulder: Float
+    var exposureOffset: Float
+    var pad0: Float = 0
+    var pad1: Float = 0
+
+    init(_ c: ChannelCurve) {
+        self.dMin = c.dMin
+        self.dMax = c.dMax
+        self.gamma = c.gamma
+        self.toe = c.toe
+        self.shoulder = c.shoulder
+        self.exposureOffset = c.exposureOffset
+    }
+}
+
+struct FilmUniforms {
+    var spectralRow0: SIMD4<Float>
+    var spectralRow1: SIMD4<Float>
+    var spectralRow2: SIMD4<Float>
+
+    var crosstalkRow0: SIMD4<Float>
+    var crosstalkRow1: SIMD4<Float>
+    var crosstalkRow2: SIMD4<Float>
+
+    var scannerRow0: SIMD4<Float>
+    var scannerRow1: SIMD4<Float>
+    var scannerRow2: SIMD4<Float>
+
+    var redCurve: FilmCurveGPU
+    var greenCurve: FilmCurveGPU
+    var blueCurve: FilmCurveGPU
+
+    var orangeMask: SIMD4<Float>
+    var halationTint: SIMD4<Float>
+    var halationParams: SIMD4<Float>
+    var reciprocityShift: SIMD4<Float>
+    var grainParams: SIMD4<Float>
+    var grainExtra: SIMD4<Float>
+
+    var lensDistort: SIMD4<Float>
+    var lensVignette: SIMD4<Float>
+    var lensFlare: SIMD4<Float>
+    var lensBloom: SIMD4<Float>
+
+    var apertureParams: SIMD4<Float>
+    var shutterParams: SIMD4<Float>
+    var motionAndScan: SIMD4<Float>
+
+    var flags0: SIMD4<Float>
+    var flags1: SIMD4<Float>
+    var flags2: SIMD4<Float>
+    var flags3: SIMD4<Float>
+}
+
+/// GPU-accelerated linear-light 35mm film simulation engine using Metal compute shaders.
+final class MetalFilmPipeline: @unchecked Sendable {
+    let device: MTLDevice?
+    private let commandQueue: MTLCommandQueue?
+    private let library: MTLLibrary?
+    private var stage1Pipeline: MTLComputePipelineState?
+    private let ciContext: CIContext
+
+    var isMetalAvailable: Bool {
+        device != nil && stage1Pipeline != nil
+    }
+
+    init() {
+        let dev = MTLCreateSystemDefaultDevice()
+        self.device = dev
+        self.commandQueue = dev?.makeCommandQueue()
+        let defaultLib = dev?.makeDefaultLibrary()
+        if let defaultLib, defaultLib.makeFunction(name: "filmStage1Develop") != nil {
+            self.library = defaultLib
+        } else if let dev {
+            let opts = MTLCompileOptions()
+            opts.mathMode = .fast
+            self.library = try? dev.makeLibrary(source: FilmPipelineShaderSource.metalSource, options: opts)
+        } else {
+            self.library = nil
+        }
+        if let dev {
+            self.ciContext = CIContext(mtlDevice: dev, options: [.workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB) ?? NSNull()])
+        } else {
+            self.ciContext = CIContext()
+        }
+        buildPipelines()
+    }
+
+    private func buildPipelines() {
+        guard let device, let library else { return }
+        if let fn = library.makeFunction(name: "filmStage1Develop") {
+            stage1Pipeline = try? device.makeComputePipelineState(function: fn)
+        }
+    }
+
+    func makeUniforms(
+        film: FilmStock,
+        lens: LensProfile,
+        settings: CameraSettings,
+        toggles: EffectToggles,
+        meteredEV100: Float,
+        frameSeed: Float,
+        motionVector: SIMD2<Float> = .zero
+    ) -> FilmUniforms {
+        let deltaStops = PipelineMath.exposureDeltaStops(selected: settings, meteredEV100: meteredEV100)
+        let exposureGain = PipelineMath.linearExposureGain(deltaStops: deltaStops)
+        let recLoss = PipelineMath.reciprocityStopLoss(shutterSeconds: settings.shutterSeconds, params: film.reciprocity)
+        let recShift = PipelineMath.reciprocityColorShift(shutterSeconds: settings.shutterSeconds, params: film.reciprocity)
+        let sbStrength = PipelineMath.starburstStrength(aperture: settings.aperture)
+
+        let rawOnly = toggles == .rawLinearOnly
+        let lensOn = toggles.lensEffects && !rawOnly
+        let apOn = toggles.apertureEffects && !rawOnly
+        let shOn = toggles.shutterEffects && !rawOnly
+
+        return FilmUniforms(
+            spectralRow0: row(film.spectralMatrix, 0),
+            spectralRow1: row(film.spectralMatrix, 3),
+            spectralRow2: row(film.spectralMatrix, 6),
+            crosstalkRow0: row(film.crosstalkMatrix, 0),
+            crosstalkRow1: row(film.crosstalkMatrix, 3),
+            crosstalkRow2: row(film.crosstalkMatrix, 6),
+            scannerRow0: row(film.scannerMatrix, 0),
+            scannerRow1: row(film.scannerMatrix, 3),
+            scannerRow2: row(film.scannerMatrix, 6),
+            redCurve: FilmCurveGPU(film.curves.red),
+            greenCurve: FilmCurveGPU(film.curves.green),
+            blueCurve: FilmCurveGPU(film.curves.blue),
+            orangeMask: SIMD4<Float>(film.orangeMaskSIMD, 0),
+            halationTint: SIMD4<Float>(film.halation.tintSIMD, film.halation.strength),
+            halationParams: SIMD4<Float>(film.halation.threshold, film.halation.radius, film.halation.enabled ? 1 : 0, 0),
+            reciprocityShift: SIMD4<Float>(recShift, recLoss),
+            grainParams: SIMD4<Float>(film.grain.baseAmount, film.grain.size, film.grain.colorVariation, film.grain.densityPeak),
+            grainExtra: SIMD4<Float>(film.grain.densityWidth, Float(settings.iso), frameSeed, film.isMonochrome ? 1 : 0),
+            lensDistort: SIMD4<Float>(lens.distortionK1, lens.distortionK2, lens.cornerSoftness, lens.chromaticAberration),
+            lensVignette: SIMD4<Float>(lens.vignetteStrength, lens.vignettePower, settings.aperture, lens.maxAperture),
+            lensFlare: SIMD4<Float>(lens.flareTintSIMD, lens.flareIntensity),
+            lensBloom: SIMD4<Float>(lens.bloomStrength, lens.bloomThreshold, Float(lens.ghostCount), lens.coatingWarmth),
+            apertureParams: SIMD4<Float>(lens.focalLengthMM, settings.focusDistanceMeters, Float(lens.bladeCount), sbStrength),
+            shutterParams: SIMD4<Float>(exposureGain, settings.pushPullStops, film.type == .slide ? 1 : 0, film.scannerContrast),
+            motionAndScan: SIMD4<Float>(motionVector.x, motionVector.y, film.scannerWarmth, 0),
+            flags0: SIMD4<Float>(
+                (lensOn && toggles.distortion) ? 1 : 0,
+                (lensOn && toggles.cornerSoftness) ? 1 : 0,
+                (lensOn && toggles.vignetting) ? 1 : 0,
+                (lensOn && toggles.chromaticAberration) ? 1 : 0
+            ),
+            flags1: SIMD4<Float>(
+                (lensOn && toggles.flareAndBloom) ? 1 : 0,
+                (apOn && toggles.depthOfField) ? 1 : 0,
+                (apOn && toggles.starbursts) ? 1 : 0,
+                (shOn && toggles.motionBlur) ? 1 : 0
+            ),
+            flags2: SIMD4<Float>(
+                (toggles.filmExposure && !rawOnly) ? 1 : 0,
+                (toggles.halation && !rawOnly) ? 1 : 0,
+                (toggles.filmResponse && !rawOnly) ? 1 : 0,
+                (toggles.reciprocityFailure && !rawOnly) ? 1 : 0
+            ),
+            flags3: SIMD4<Float>(
+                (toggles.crosstalk && !rawOnly) ? 1 : 0,
+                (toggles.grain && !rawOnly) ? 1 : 0,
+                (toggles.developmentAndScan && !rawOnly) ? 1 : 0,
+                rawOnly ? 1 : 0
+            )
+        )
+    }
+
+    private func row(_ m: [Float], _ offset: Int) -> SIMD4<Float> {
+        guard m.count == 9 else {
+            return offset == 0 ? SIMD4(1, 0, 0, 0) : (offset == 3 ? SIMD4(0, 1, 0, 0) : SIMD4(0, 0, 1, 0))
+        }
+        return SIMD4<Float>(m[offset], m[offset + 1], m[offset + 2], 0)
+    }
+
+    /// Decodes a Bayer RAW DNG (or processed image data) linearly using CIRAWFilter.
+    func decodeLinearScene(from imageData: Data, maxDimension: Int = 1024) -> SyntheticLinearScene? {
+        var linearCI: CIImage?
+        if let rawFilter = CIRAWFilter(imageData: imageData, identifierHint: nil) {
+            rawFilter.boostAmount = 0.0
+            rawFilter.boostShadowAmount = 0.0
+            rawFilter.localToneMapAmount = 0.0
+            rawFilter.exposure = 0.0
+            rawFilter.baselineExposure = 0.0
+            rawFilter.isLensCorrectionEnabled = false
+            rawFilter.isGamutMappingEnabled = false
+            if rawFilter.isColorNoiseReductionSupported {
+                rawFilter.colorNoiseReductionAmount = 0.0
+            }
+            if rawFilter.isLuminanceNoiseReductionSupported {
+                rawFilter.luminanceNoiseReductionAmount = 0.0
+            }
+            let native = rawFilter.nativeSize
+            if max(native.width, native.height) > CGFloat(maxDimension) {
+                rawFilter.scaleFactor = Float(CGFloat(maxDimension) / max(native.width, native.height))
+            }
+            linearCI = rawFilter.outputImage
+        } else if let ci = CIImage(data: imageData) {
+            let maxSide = max(ci.extent.width, ci.extent.height)
+            let scale = maxSide > CGFloat(maxDimension) ? CGFloat(maxDimension) / maxSide : 1.0
+            linearCI = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        }
+
+        guard let img = linearCI else { return nil }
+        let width = max(1, Int(img.extent.width.rounded()))
+        let height = max(1, Int(img.extent.height.rounded()))
+        let linearCS = CGColorSpace(name: CGColorSpace.extendedLinearSRGB) ?? CGColorSpaceCreateDeviceRGB()
+        var floats = [Float](repeating: 0, count: width * height * 4)
+        floats.withUnsafeMutableBytes { ptr in
+            if let base = ptr.baseAddress {
+                ciContext.render(
+                    img,
+                    toBitmap: base,
+                    rowBytes: width * 4 * MemoryLayout<Float>.size,
+                    bounds: img.extent,
+                    format: .RGBAf,
+                    colorSpace: linearCS
+                )
+            }
+        }
+        return SyntheticLinearScene(
+            width: width,
+            height: height,
+            rgbaFloat32: floats,
+            depthMeters: [Float](repeating: 2.0, count: width * height)
+        )
+    }
+
+    func render(
+        scene: SyntheticLinearScene,
+        film: FilmStock,
+        lens: LensProfile,
+        settings: CameraSettings,
+        toggles: EffectToggles,
+        meteredEV100: Float,
+        frameSeed: Float = 1.0,
+        motionVector: SIMD2<Float> = .zero
+    ) -> CGImage? {
+        guard let device, let commandQueue, let pipeline = stage1Pipeline else {
+            return renderCPUFallback(
+                scene: scene,
+                film: film,
+                lens: lens,
+                settings: settings,
+                toggles: toggles,
+                meteredEV100: meteredEV100,
+                frameSeed: frameSeed
+            )
+        }
+
+        let w = scene.width
+        let h = scene.height
+        let inDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba32Float, width: w, height: h, mipmapped: false)
+        inDesc.usage = [.shaderRead]
+        let outDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false)
+        outDesc.usage = [.shaderWrite]
+
+        guard let inTex = device.makeTexture(descriptor: inDesc),
+              let outTex = device.makeTexture(descriptor: outDesc) else {
+            return nil
+        }
+
+        scene.rgbaFloat32.withUnsafeBytes { rawPtr in
+            if let base = rawPtr.baseAddress {
+                inTex.replace(
+                    region: MTLRegionMake2D(0, 0, w, h),
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: w * 4 * MemoryLayout<Float>.size
+                )
+            }
+        }
+
+        var uniforms = makeUniforms(
+            film: film,
+            lens: lens,
+            settings: settings,
+            toggles: toggles,
+            meteredEV100: meteredEV100,
+            frameSeed: frameSeed,
+            motionVector: motionVector
+        )
+
+        guard let cmd = commandQueue.makeCommandBuffer(),
+              let enc = cmd.makeComputeCommandEncoder() else {
+            return nil
+        }
+
+        enc.setComputePipelineState(pipeline)
+        enc.setTexture(inTex, index: 0)
+        enc.setTexture(outTex, index: 1)
+        enc.setBytes(&uniforms, length: MemoryLayout<FilmUniforms>.stride, index: 0)
+
+        let tgW = min(16, pipeline.threadExecutionWidth)
+        let tgH = max(1, pipeline.maxTotalThreadsPerThreadgroup / tgW)
+        let tg = MTLSize(width: tgW, height: tgH, depth: 1)
+        let grid = MTLSize(width: (w + tgW - 1) / tgW, height: (h + tgH - 1) / tgH, depth: 1)
+        enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+
+        var outBytes = [UInt8](repeating: 255, count: w * h * 4)
+        outBytes.withUnsafeMutableBytes { ptr in
+            if let base = ptr.baseAddress {
+                outTex.getBytes(base, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+            }
+        }
+        return SyntheticSceneGenerator.makeCGImage(rgba8: outBytes, width: w, height: h)
+    }
+
+    private func renderCPUFallback(
+        scene: SyntheticLinearScene,
+        film: FilmStock,
+        lens: LensProfile,
+        settings: CameraSettings,
+        toggles: EffectToggles,
+        meteredEV100: Float,
+        frameSeed: Float
+    ) -> CGImage? {
+        let width = scene.width
+        let height = scene.height
+        let count = width * height
+        let seed = UInt32(max(0, frameSeed).rounded())
+        let lensEnabled = toggles.lensEffects && toggles != .rawLinearOnly
+        var opticalPixels = [SIMD3<Float>](repeating: .zero, count: count)
+        var exposedPixels = [SIMD3<Float>](repeating: .zero, count: count)
+        var bytes = [UInt8](repeating: 255, count: count * 4)
+
+        for y in 0..<height {
+            for x in 0..<width {
+                let uv = SIMD2<Float>(
+                    Float(x) / Float(max(1, width - 1)),
+                    Float(y) / Float(max(1, height - 1))
+                )
+                var rgb = lensEnabled
+                    ? sampleLensRGB(scene: scene, uv: uv, lens: lens, settings: settings, toggles: toggles)
+                    : sampleScene(scene, uv: uv)
+
+                if lensEnabled && toggles.vignetting {
+                    let aspect = Float(width) / Float(height)
+                    let centered = SIMD2<Float>((uv.x - 0.5) * aspect, uv.y - 0.5)
+                    let radius = simd_length(centered) / max(0.0001, sqrt(aspect * aspect * 0.25 + 0.25))
+                    rgb *= PipelineMath.vignetteFactor(
+                        radiusNormalized: radius,
+                        strength: lens.vignetteStrength,
+                        power: lens.vignettePower,
+                        aperture: settings.aperture,
+                        maxAperture: lens.maxAperture
+                    )
+                }
+                opticalPixels[y * width + x] = max(SIMD3<Float>(repeating: 0), rgb)
+            }
+        }
+
+        if lensEnabled && toggles.flareAndBloom {
+            let baseOpticalPixels = opticalPixels
+            let ghostCount = max(0, min(8, lens.ghostCount))
+            let center = SIMD2<Float>(repeating: 0.5)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let index = y * width + x
+                    let uv = SIMD2<Float>(
+                        Float(x) / Float(max(1, width - 1)),
+                        Float(y) / Float(max(1, height - 1))
+                    )
+                    let texel = SIMD2<Float>(1 / Float(width), 1 / Float(height))
+                    var bloomEnergy: Float = 0
+                    for offset in [SIMD2<Float>(2, 0), SIMD2<Float>(-2, 0), SIMD2<Float>(0, 2), SIMD2<Float>(0, -2)] {
+                        let sample = samplePixels(baseOpticalPixels, width: width, height: height, uv: uv + texel * offset)
+                        bloomEnergy += max(0, PipelineMath.luminance(sample) - lens.bloomThreshold)
+                    }
+                    bloomEnergy = (bloomEnergy * 0.25) / (1 + bloomEnergy * 0.0625)
+                    let baseRGB = baseOpticalPixels[index]
+                    var lensRGB = baseRGB + SIMD3<Float>(repeating: bloomEnergy * lens.bloomStrength)
+
+                    let centered = uv - center
+                    var ghostEnergy: Float = 0
+                    for ghost in 0..<ghostCount {
+                        let scale = 0.25 + 0.18 * Float(ghost)
+                        let ghostRGB = samplePixels(baseOpticalPixels, width: width, height: height, uv: center - centered * scale)
+                        let excess = max(0, PipelineMath.luminance(ghostRGB) - lens.bloomThreshold)
+                        ghostEnergy += excess / (1 + excess * 0.25)
+                    }
+                    lensRGB += lens.flareTintSIMD * (ghostEnergy * lens.flareIntensity * 0.035)
+                    opticalPixels[index] = lensRGB * SIMD3<Float>(1 + lens.coatingWarmth, 1, 1 - lens.coatingWarmth)
+                }
+            }
+        }
+
+        let delta = PipelineMath.exposureDeltaStops(selected: settings, meteredEV100: meteredEV100)
+        let gain = PipelineMath.linearExposureGain(deltaStops: delta)
+        for index in 0..<count {
+            var rgb = opticalPixels[index]
+            if toggles.filmExposure {
+                rgb = PipelineMath.applyMatrix3x3(film.spectralMatrix, to: rgb * gain)
+            }
+            exposedPixels[index] = max(SIMD3<Float>(repeating: 0.0001), rgb)
+        }
+
+        let radius = max(1, Int((film.halation.radius * Float(min(width, height))).rounded()))
+        let neighbors: [(Int, Int)] = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
+        let curves = [film.curves.red, film.curves.green, film.curves.blue]
+        let orangeMask = [film.orangeMaskSIMD.x, film.orangeMaskSIMD.y, film.orangeMaskSIMD.z]
+
+        for y in 0..<height {
+            for x in 0..<width {
+                let index = y * width + x
+                let p = index * 4
+                var rgb = exposedPixels[index]
+
+                if toggles.halation && film.halation.enabled {
+                    var energy: Float = 0
+                    for (dx, dy) in neighbors {
+                        let sx = max(0, min(width - 1, x + dx * radius))
+                        let sy = max(0, min(height - 1, y + dy * radius))
+                        energy += PipelineMath.halationExcess(
+                            linearLuminance: PipelineMath.luminance(exposedPixels[sy * width + sx]),
+                            params: film.halation
+                        )
+                    }
+                    rgb += film.halation.tintSIMD * (energy * 0.125 * film.halation.strength)
+                }
+
+                var density = rgb
+                if toggles.filmResponse {
+                    density = SIMD3<Float>(
+                        PipelineMath.hdDensity(linearExposure: rgb.x, curve: curves[0], pushPullStops: settings.pushPullStops),
+                        PipelineMath.hdDensity(linearExposure: rgb.y, curve: curves[1], pushPullStops: settings.pushPullStops),
+                        PipelineMath.hdDensity(linearExposure: rgb.z, curve: curves[2], pushPullStops: settings.pushPullStops)
+                    )
+                    if toggles.crosstalk {
+                        density = PipelineMath.applyMatrix3x3(film.crosstalkMatrix, to: density)
+                    }
+                    if toggles.grain {
+                        let values = [density.x, density.y, density.z]
+                        let gx = Int(Float(x) / max(0.2, film.grain.size))
+                        let gy = Int(Float(y) / max(0.2, film.grain.size))
+                        let common = PipelineMath.deterministicGrainNoise(x: gx, y: gy, seed: seed, channel: 0)
+                        var grained = [Float](repeating: 0, count: 3)
+                        for channel in 0..<3 {
+                            let independent = film.isMonochrome ? common : PipelineMath.deterministicGrainNoise(
+                                x: gx,
+                                y: gy,
+                                seed: seed,
+                                channel: UInt32(channel + 1)
+                            )
+                            let noise = common * (1 - film.grain.colorVariation) + independent * film.grain.colorVariation
+                            let curve = curves[channel]
+                            let normalized = max(0, min(1, (values[channel] - curve.dMin) / max(0.1, curve.dMax - curve.dMin)))
+                            let amplitude = PipelineMath.grainAmplitude(normalizedDensity: normalized, iso: Float(settings.iso), params: film.grain)
+                            grained[channel] = max(curve.dMin, values[channel] + noise * amplitude)
+                        }
+                        density = SIMD3<Float>(grained[0], grained[1], grained[2])
+                    }
+                }
+
+                var outLinear = rgb
+                if toggles.developmentAndScan {
+                    if toggles.filmResponse {
+                        outLinear = SIMD3<Float>(
+                            PipelineMath.scanDensityToLinear(density: density.x, curve: curves[0], type: film.type, orangeMaskComponent: orangeMask[0], scannerContrast: film.scannerContrast),
+                            PipelineMath.scanDensityToLinear(density: density.y, curve: curves[1], type: film.type, orangeMaskComponent: orangeMask[1], scannerContrast: film.scannerContrast),
+                            PipelineMath.scanDensityToLinear(density: density.z, curve: curves[2], type: film.type, orangeMaskComponent: orangeMask[2], scannerContrast: film.scannerContrast)
+                        )
+                    } else {
+                        outLinear = max(SIMD3<Float>(repeating: 0), min(SIMD3<Float>(repeating: 1), rgb))
+                    }
+                    outLinear = max(SIMD3<Float>(repeating: 0), PipelineMath.applyMatrix3x3(film.scannerMatrix, to: outLinear))
+                    outLinear *= SIMD3<Float>(1 + film.scannerWarmth * 0.45, 1, 1 - film.scannerWarmth * 0.45)
+                    if film.isMonochrome {
+                        outLinear = SIMD3<Float>(repeating: PipelineMath.luminance(outLinear))
+                    }
+                } else {
+                    outLinear = rgb / (SIMD3<Float>(repeating: 1) + rgb)
+                }
+
+                bytes[p] = UInt8(max(0, min(255, Int((PipelineMath.linearToSRGB(outLinear.x) * 255).rounded()))))
+                bytes[p + 1] = UInt8(max(0, min(255, Int((PipelineMath.linearToSRGB(outLinear.y) * 255).rounded()))))
+                bytes[p + 2] = UInt8(max(0, min(255, Int((PipelineMath.linearToSRGB(outLinear.z) * 255).rounded()))))
+            }
+        }
+        return SyntheticSceneGenerator.makeCGImage(rgba8: bytes, width: width, height: height)
+    }
+
+    private func sampleScene(_ scene: SyntheticLinearScene, uv: SIMD2<Float>) -> SIMD3<Float> {
+        let x = max(0, min(Float(scene.width - 1), uv.x * Float(max(0, scene.width - 1))))
+        let y = max(0, min(Float(scene.height - 1), uv.y * Float(max(0, scene.height - 1))))
+        let x0 = Int(x)
+        let y0 = Int(y)
+        let x1 = min(scene.width - 1, x0 + 1)
+        let y1 = min(scene.height - 1, y0 + 1)
+        let fx = x - Float(x0)
+        let fy = y - Float(y0)
+        func pixel(_ px: Int, _ py: Int) -> SIMD3<Float> {
+            let offset = (py * scene.width + px) * 4
+            return SIMD3<Float>(scene.rgbaFloat32[offset], scene.rgbaFloat32[offset + 1], scene.rgbaFloat32[offset + 2])
+        }
+        let top = pixel(x0, y0) * (1 - fx) + pixel(x1, y0) * fx
+        let bottom = pixel(x0, y1) * (1 - fx) + pixel(x1, y1) * fx
+        return top * (1 - fy) + bottom * fy
+    }
+
+    private func samplePixels(_ pixels: [SIMD3<Float>], width: Int, height: Int, uv: SIMD2<Float>) -> SIMD3<Float> {
+        let x = max(0, min(Float(width - 1), uv.x * Float(max(0, width - 1))))
+        let y = max(0, min(Float(height - 1), uv.y * Float(max(0, height - 1))))
+        let x0 = Int(x)
+        let y0 = Int(y)
+        let x1 = min(width - 1, x0 + 1)
+        let y1 = min(height - 1, y0 + 1)
+        let fx = x - Float(x0)
+        let fy = y - Float(y0)
+        let top = pixels[y0 * width + x0] * (1 - fx) + pixels[y0 * width + x1] * fx
+        let bottom = pixels[y1 * width + x0] * (1 - fx) + pixels[y1 * width + x1] * fx
+        return top * (1 - fy) + bottom * fy
+    }
+
+    private func sampleLensRGB(
+        scene: SyntheticLinearScene,
+        uv: SIMD2<Float>,
+        lens: LensProfile,
+        settings: CameraSettings,
+        toggles: EffectToggles
+    ) -> SIMD3<Float> {
+        let aspect = Float(scene.width) / Float(scene.height)
+        let focalScale = min(1, 35.0 / max(35.0, lens.focalLengthMM))
+        let centered = SIMD2<Float>((uv.x - 0.5) * aspect, uv.y - 0.5) * focalScale
+        let r2 = simd_dot(centered, centered)
+        let distort = toggles.distortion ? PipelineMath.distortionScale(r2: r2, k1: lens.distortionK1, k2: lens.distortionK2) : 1
+        let mappedUV = SIMD2<Float>(0.5 + centered.x * distort / aspect, 0.5 + centered.y * distort)
+        var rgb = sampleScene(scene, uv: mappedUV)
+
+        if toggles.chromaticAberration {
+            let ca = lens.chromaticAberration * r2
+            let mappedCenter = SIMD2<Float>(0.5, 0.5)
+            let offset = mappedUV - mappedCenter
+            let redUV = mappedCenter + offset * (1 + ca)
+            let blueUV = mappedCenter + offset * (1 - ca)
+            rgb.x = sampleScene(scene, uv: redUV).x
+            rgb.z = sampleScene(scene, uv: blueUV).z
+        }
+
+        if toggles.cornerSoftness {
+            let radius = simd_length(centered)
+            let wideOpen = lens.maxAperture / max(lens.maxAperture, settings.aperture)
+            let blur = max(0, min(0.28, radius * lens.cornerSoftness * (0.35 + 0.65 * wideOpen)))
+            let texel = SIMD2<Float>(1 / Float(scene.width), 1 / Float(scene.height))
+            let neighbors = sampleScene(scene, uv: mappedUV + SIMD2<Float>(texel.x, 0))
+                + sampleScene(scene, uv: mappedUV - SIMD2<Float>(texel.x, 0))
+                + sampleScene(scene, uv: mappedUV + SIMD2<Float>(0, texel.y))
+                + sampleScene(scene, uv: mappedUV - SIMD2<Float>(0, texel.y))
+            rgb = rgb * (1 - blur) + neighbors * (0.25 * blur)
+        }
+        return max(SIMD3<Float>(repeating: 0), rgb)
+    }
+}

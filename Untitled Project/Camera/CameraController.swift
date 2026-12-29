@@ -29,14 +29,18 @@ final class CameraController: NSObject {
     var isRAWAvailable = false
     var isDepthAvailable = false
     var isHardwareApertureAdjustable = false
-    var statusMessage = "Ready"
+    var statusMessage: LocalizedStringResource = "Ready"
     var meteredEV100: Float = 9.8
-    var latestPreviewFrame: CGImage?
+    var previewFrameID: UInt64 = 0
+    @ObservationIgnored private(set) var latestPreviewScene: SyntheticLinearScene?
 
     @ObservationIgnored private let sessionQueue = DispatchQueue(label: "com.halideroll.camera.session")
     @ObservationIgnored private let photoOutput = AVCapturePhotoOutput()
     @ObservationIgnored private let videoOutput = AVCaptureVideoDataOutput()
     @ObservationIgnored private let videoQueue = DispatchQueue(label: "com.halideroll.camera.video")
+    @ObservationIgnored private nonisolated(unsafe) let previewCIContext = CIContext()
+    @ObservationIgnored private nonisolated(unsafe) var lastPreviewFrameTime: TimeInterval = 0
+    @ObservationIgnored private nonisolated(unsafe) var lastMeterUpdateTime: TimeInterval = 0
     @ObservationIgnored private var videoDevice: AVCaptureDevice?
     @ObservationIgnored private nonisolated(unsafe) weak var meteringDevice: AVCaptureDevice?
     private var activeContinuation: CheckedContinuation<RawCapturePayload?, Never>?
@@ -327,15 +331,69 @@ extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        guard let device = meteringDevice else { return }
-        let shutter = Float(CMTimeGetSeconds(device.exposureDuration))
-        let aperture = device.lensAperture
-        let iso = device.iso
-        guard shutter > 0, iso > 0 else { return }
-        let ev = PipelineMath.ev100(aperture: aperture, shutterSeconds: shutter, iso: iso)
-
-        Task { @MainActor in
-            self.meteredEV100 = self.meteredEV100 * 0.85 + ev * 0.15
+        let now = Date.timeIntervalSinceReferenceDate
+        var previewScene: SyntheticLinearScene?
+        if now - lastPreviewFrameTime >= 1.0 / 24.0 {
+            lastPreviewFrameTime = now
+            if let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
+                previewScene = makeLinearPreviewScene(from: pixelBuffer)
+            }
         }
+
+        var meterEV100: Float?
+        if now - lastMeterUpdateTime >= 0.25 {
+            lastMeterUpdateTime = now
+            if let device = meteringDevice {
+                let shutter = Float(CMTimeGetSeconds(device.exposureDuration))
+                let aperture = device.lensAperture
+                let iso = device.iso
+                if shutter > 0, iso > 0 {
+                    meterEV100 = PipelineMath.ev100(aperture: aperture, shutterSeconds: shutter, iso: iso)
+                }
+            }
+        }
+
+        guard previewScene != nil || meterEV100 != nil else { return }
+        Task { @MainActor in
+            if let previewScene {
+                self.latestPreviewScene = previewScene
+                self.previewFrameID &+= 1
+            }
+            if let meterEV100 {
+                self.meteredEV100 = self.meteredEV100 * 0.85 + meterEV100 * 0.15
+            }
+        }
+    }
+
+    nonisolated private func makeLinearPreviewScene(from pixelBuffer: CVPixelBuffer) -> SyntheticLinearScene? {
+        let image = CIImage(cvPixelBuffer: pixelBuffer)
+        let extent = image.extent.integral
+        guard extent.width > 0, extent.height > 0 else { return nil }
+
+        let width = 480
+        let height = max(1, Int((CGFloat(width) * extent.height / extent.width).rounded()))
+        let scale = CGFloat(width) / extent.width
+        let translated = image.transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
+        let scaled = translated.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        let colorSpace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB) ?? CGColorSpaceCreateDeviceRGB()
+        var pixels = [Float](repeating: 0, count: width * height * 4)
+        pixels.withUnsafeMutableBytes { buffer in
+            guard let baseAddress = buffer.baseAddress else { return }
+            previewCIContext.render(
+                scaled,
+                toBitmap: baseAddress,
+                rowBytes: width * 4 * MemoryLayout<Float>.size,
+                bounds: bounds,
+                format: .RGBAf,
+                colorSpace: colorSpace
+            )
+        }
+        return SyntheticLinearScene(
+            width: width,
+            height: height,
+            rgbaFloat32: pixels,
+            depthMeters: [Float](repeating: 2.0, count: width * height)
+        )
     }
 }

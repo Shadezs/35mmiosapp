@@ -214,6 +214,17 @@ nonisolated enum PipelineMath {
         return params.baseAmount * isoScale * (0.28 + 0.72 * densityEnvelope)
     }
 
+    /// Deterministic, zero-centered noise shared by the CPU renderer and Metal shader.
+    static func deterministicGrainNoise(x: Int, y: Int, seed: UInt32, channel: UInt32) -> Float {
+        var value = UInt32(truncatingIfNeeded: x) &* 374_761_393
+        value = value &+ (UInt32(truncatingIfNeeded: y) &* 668_265_263)
+        value = value &+ (seed &* 2_246_822_519)
+        value = value &+ (channel &* 3_266_489_917)
+        value = (value ^ (value >> 13)) &* 1_274_126_177
+        value ^= value >> 16
+        return Float(value & 0x00ff_ffff) * (2.0 / 16_777_215.0) - 1.0
+    }
+
     /// Halation excess light above film-base reflection threshold.
     static func halationExcess(
         linearLuminance: Float,
