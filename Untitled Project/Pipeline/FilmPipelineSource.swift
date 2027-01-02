@@ -173,11 +173,11 @@ nonisolated enum FilmPipelineShaderSource {
         constant FilmUniforms& u
     ) {
         float3 rgb = lensOpticsRGB(source, uv, u);
-        uint2 size = uint2(source.get_width(), source.get_height());
+        uint2 depthSize = uint2(depthMap.get_width(), depthMap.get_height());
         int bladeCount = int(clamp(u.apertureParams.z, 3.0f, 12.0f));
 
         if (u.flags1.y > 0.5f) {
-            uint2 depthCoordinate = uint2(clamp(uv, 0.0f, 1.0f) * float2(max(uint2(1), size) - 1));
+            uint2 depthCoordinate = uint2(clamp(uv, 0.0f, 1.0f) * float2(max(uint2(1), depthSize) - 1));
             float depthM = max(u.apertureParams.x * 0.0011f, depthMap.read(depthCoordinate).r);
             float focalMM = max(1.0f, u.apertureParams.x);
             float focusMM = max(focalMM * 1.1f, u.apertureParams.y * 1000.0f);
@@ -194,7 +194,7 @@ nonisolated enum FilmPipelineShaderSource {
                     float localAngle = fmod(angle + sector * 0.5f, sector) - sector * 0.5f;
                     float polygonRadius = cos(3.14159265359f / float(bladeCount)) / max(0.25f, cos(localAngle));
                     float2 pixelOffset = float2(cos(angle), sin(angle)) * (radiusPixels * polygonRadius);
-                    float2 sampleUV = uv + pixelOffset / float2(size);
+                    float2 sampleUV = uv + pixelOffset / float2(float(source.get_width()), float(source.get_height()));
                     bokeh += sampleLensRGB(source, sampleUV, u);
                 }
                 rgb = bokeh / 8.0f;

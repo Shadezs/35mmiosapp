@@ -98,14 +98,14 @@ nonisolated struct EffectToggles: Codable, Hashable, Sendable {
         developmentAndScan: false
     )
 }
-nonisolated enum RollLength: Int, CaseIterable, Identifiable, Sendable {
+nonisolated enum RollLength: Int, CaseIterable, Identifiable, Codable, Sendable {
     case twentyFour = 24
     case thirtySix = 36
 
     var id: Int { rawValue }
 }
 
-nonisolated struct LatentFilmFrame: Identifiable {
+nonisolated struct LatentFilmFrame: Identifiable, Sendable {
     let id: UUID
     let scene: SyntheticLinearScene
     let settings: CameraSettings
@@ -130,13 +130,21 @@ nonisolated struct LatentFilmFrame: Identifiable {
     }
 }
 
-struct DevelopedFilmFrame: Identifiable {
+nonisolated struct DevelopedFilmFrame: Identifiable, Sendable {
     let id: UUID
     let image: CGImage
     let frameNumber: Int
+    let fullResolutionFileURL: URL?
+
+    init(id: UUID, image: CGImage, frameNumber: Int, fullResolutionFileURL: URL? = nil) {
+        self.id = id
+        self.image = image
+        self.frameNumber = frameNumber
+        self.fullResolutionFileURL = fullResolutionFileURL
+    }
 }
 
-struct FilmRoll {
+struct FilmRoll: Sendable {
     let length: RollLength
     let filmID: String
     private(set) var latentFrames: [LatentFilmFrame] = []
@@ -147,6 +155,7 @@ struct FilmRoll {
     var isFull: Bool { remainingFrames == 0 }
     var isDeveloped: Bool { developedFrames != nil }
     var hasStarted: Bool { frameCount > 0 }
+    var canDevelop: Bool { hasStarted && !isDeveloped }
     var canExpose: Bool { !isFull && !isDeveloped }
 
     mutating func append(_ frame: LatentFilmFrame) -> Bool {
@@ -169,8 +178,17 @@ struct FilmRoll {
         ))
     }
 
+    mutating func installDevelopedFrames(_ frames: [DevelopedFilmFrame]) -> Bool {
+        guard canDevelop, frames.count == latentFrames.count else { return false }
+        for (index, frame) in frames.enumerated() {
+            guard frame.id == latentFrames[index].id, frame.frameNumber == index + 1 else { return false }
+        }
+        developedFrames = frames
+        return true
+    }
+
     mutating func develop(render: (LatentFilmFrame) -> CGImage?) -> Bool {
-        guard isFull, !isDeveloped else { return false }
+        guard canDevelop else { return false }
 
         var renderedFrames: [DevelopedFilmFrame] = []
         renderedFrames.reserveCapacity(latentFrames.count)
@@ -179,8 +197,7 @@ struct FilmRoll {
             renderedFrames.append(DevelopedFilmFrame(id: frame.id, image: image, frameNumber: index + 1))
         }
 
-        developedFrames = renderedFrames
-        return true
+        return installDevelopedFrames(renderedFrames)
     }
 }
 

@@ -3,6 +3,11 @@ import Photos
 import SwiftUI
 import UIKit
 
+private struct FilmDevelopmentResult: Sendable {
+    let frames: [DevelopedFilmFrame]
+    let usedPreviewFallback: Bool
+}
+
 struct ContentView: View {
     private let catalog = GearCatalog.shared
     @State private var pipeline = MetalFilmPipeline()
@@ -20,12 +25,16 @@ struct ContentView: View {
     @State private var isSavingToPhotos = false
     @State private var photoSaveMessage: LocalizedStringResource?
     @State private var roll = FilmRoll(length: .twentyFour, filmID: "solis-400")
+    @State private var rollPersistence = FilmRollPersistence()
     @State private var simulatorScene = SyntheticSceneGenerator.makeTestScene(width: 480, height: 320)
     @State private var simulatorPreviewImage: CGImage?
     @State private var previewRenderer = FilmPreviewRenderer()
     @State private var isCapturing = false
     @State private var isWinding = false
     @State private var isDeveloping = false
+    @State private var isRestoringRoll = true
+    @State private var isPreparingNewRoll = false
+    @State private var showingPartialDevelopConfirmation = false
     @State private var captureError: LocalizedStringResource?
 
     private enum CameraSheet: String, Identifiable {
@@ -42,12 +51,15 @@ struct ContentView: View {
     private var selectedCamera: CameraBody { catalog.camera(id: selectedCameraID) }
     private var selectedLens: LensProfile { catalog.lens(id: selectedLensID) }
     private var gearIsLocked: Bool { roll.hasStarted || roll.isDeveloped }
+    private var canCapture: Bool {
+        camera.isSimulator || (camera.isAuthorized && camera.isRunning)
+    }
 
     var body: some View {
         ZStack {
             Color(red: 0.07, green: 0.07, blue: 0.065).ignoresSafeArea()
             ScrollView {
-                VStack(spacing: 18) {
+                VStack(spacing: 9) {
                     CameraHeaderView(status: camera.statusMessage) {
                         activeSheet = .debugLab
                     }
@@ -55,7 +67,7 @@ struct ContentView: View {
                     CameraViewfinderSection(
                         session: camera.session,
                         isSimulator: camera.isSimulator,
-                        processedImage: previewRenderer.image,
+                        previewRenderer: previewRenderer,
                         simulatorImage: simulatorPreviewImage,
                         viewfinderCoverage: selectedCamera.viewfinderCoverage
                     )
@@ -77,7 +89,7 @@ struct ContentView: View {
                     ExposureControlSection(
                         settings: $settings,
                         lens: selectedLens,
-                        meteredEV100: camera.meteredEV100,
+                        camera: camera,
                         supportsManualFocus: camera.isManualFocusSupported || camera.isSimulator
                     )
 
@@ -86,14 +98,24 @@ struct ContentView: View {
                         frameCount: roll.frameCount,
                         remainingFrames: roll.remainingFrames,
                         isFull: roll.isFull,
+                        canDevelop: roll.canDevelop,
                         isDeveloped: roll.isDeveloped,
+                        canCapture: canCapture,
                         isCapturing: isCapturing,
                         isWinding: isWinding,
+                        isRestoringRoll: isRestoringRoll,
+                        isPreparingNewRoll: isPreparingNewRoll,
                         isDeveloping: isDeveloping,
                         canChangeLength: !gearIsLocked,
                         captureAction: { Task { await captureFrame() } },
-                        developAction: developRoll,
-                        newRollAction: startNewRoll
+                        developAction: {
+                            if roll.isFull {
+                                developRoll()
+                            } else {
+                                showingPartialDevelopConfirmation = true
+                            }
+                        },
+                        newRollAction: { Task { await startNewRoll() } }
                     )
 
                     if let captureError {
@@ -114,9 +136,9 @@ struct ContentView: View {
                         .buttonStyle(.bordered)
                     }
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 14)
-                .padding(.bottom, 28)
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 20)
             }
         }
         .preferredColorScheme(.dark)
@@ -158,11 +180,36 @@ struct ContentView: View {
                 .preferredColorScheme(.dark)
             }
         }
+        .confirmationDialog(
+            "Develop this partial roll?",
+            isPresented: $showingPartialDevelopConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Develop Partial Roll") { developRoll() }
+            Button("Keep Shooting", role: .cancel) {}
+        } message: {
+            Text("Developing now will end this roll. You won't be able to add more photos.")
+        }
         .task {
+            do {
+                if let restored = try await rollPersistence.restore() {
+                    roll = restored.roll
+                    selectedCameraID = restored.cameraID
+                    selectedLensID = restored.lensID
+                    selectedFilmID = restored.roll.filmID
+                    rollLength = restored.roll.length
+                    savedFrameIDs = restored.savedFrameIDs
+                    settings = restored.roll.latentFrames.last?.settings ?? settings
+                }
+            } catch {
+                NSLog("Could not restore the saved roll: %@", String(describing: error))
+                captureError = "The saved roll could not be restored. Its files have not been deleted."
+            }
             simulatorPreviewImage = SyntheticSceneGenerator.makeSRGBPreviewImage(from: simulatorScene)
             await camera.requestAndStart()
             camera.applyHardwareSettings(settings, lens: selectedLens)
             refreshPreview()
+            isRestoringRoll = false
         }
         .onDisappear { camera.stop() }
         .onChange(of: settings) { _, newSettings in
@@ -217,16 +264,28 @@ struct ContentView: View {
         cameraSounds.playShutter(signature: selectedCamera.shutterSignature)
         defer { isCapturing = false }
 
+        let frameID = UUID()
         let scene: SyntheticLinearScene
+        let frameMeteredEV100: Float
         if camera.isSimulator {
             scene = simulatorScene
+            frameMeteredEV100 = camera.meteredEV100
         } else {
             guard let payload = await camera.captureLatentFrame(),
-                  let imageData = payload.rawDNGData,
+                  let imageData = payload.imageData,
                   let decodedScene = pipeline.decodeLinearScene(from: imageData, maxDimension: 640) else {
                 captureError = "The photo could not be captured or decoded. Try again."
                 return
             }
+            if payload.isBayerRAW {
+                do {
+                    try await rollPersistence.saveRawDNG(imageData, for: frameID)
+                } catch {
+                    NSLog("Could not save the original RAW capture: %@", String(describing: error))
+                    captureError = "The photo was captured, but its original RAW file could not be backed up."
+                }
+            }
+            frameMeteredEV100 = payload.meteredEV100
             scene = decodedScene.replacingDepthMap(
                 payload.depthMap,
                 fallbackMeters: settings.focusDistanceMeters
@@ -234,10 +293,11 @@ struct ContentView: View {
         }
 
         let frame = LatentFilmFrame(
+            id: frameID,
             scene: scene,
             settings: settings,
             lens: selectedLens,
-            meteredEV100: camera.meteredEV100
+            meteredEV100: frameMeteredEV100
         )
         guard roll.append(frame) else { return }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
@@ -255,38 +315,104 @@ struct ContentView: View {
                 isWinding = false
             }
         }
+        do {
+            try await rollPersistence.save(
+                roll: roll,
+                cameraID: selectedCameraID,
+                lensID: selectedLensID,
+                savedFrameIDs: savedFrameIDs
+            )
+        } catch {
+            NSLog("Could not persist the captured roll: %@", String(describing: error))
+            captureError = "This exposure is available until the app closes, but its backup could not be saved."
+        }
     }
 
     private func developRoll() {
-        guard roll.isFull, !roll.isDeveloped, !isDeveloping else { return }
+        guard roll.canDevelop, !isDeveloping else { return }
         isDeveloping = true
         developmentProgress = 0
         captureError = nil
+        photoSaveMessage = nil
         activeSheet = .darkroom
 
         let frames = roll.latentFrames
         let film = catalog.film(id: roll.filmID)
         let pipeline = pipeline
+        let persistence = rollPersistence
         let (progressStream, progressContinuation) = AsyncStream<Double>.makeStream()
-        let renderTask = Task.detached(priority: .userInitiated) { [frames, film, pipeline, progressContinuation] () -> [DevelopedFilmFrame]? in
+        let renderTask = Task.detached(priority: .userInitiated) { [frames, film, pipeline, persistence, progressContinuation] () -> FilmDevelopmentResult? in
             defer { progressContinuation.finish() }
             var developedFrames: [DevelopedFilmFrame] = []
             developedFrames.reserveCapacity(frames.count)
+            var usedPreviewFallback = false
 
             for (index, frame) in frames.enumerated() {
-                guard let image = pipeline.render(
-                    scene: frame.scene,
-                    film: film,
-                    lens: frame.lens,
-                    settings: frame.settings,
-                    toggles: .allOn,
-                    meteredEV100: frame.meteredEV100,
-                    frameSeed: frame.grainSeed
-                ) else { return nil }
-                developedFrames.append(DevelopedFilmFrame(id: frame.id, image: image, frameNumber: index + 1))
+                var developedFrame: DevelopedFilmFrame?
+                do {
+                    if let rawURL = try await persistence.rawDNGURL(for: frame.id) {
+                        do {
+                            let rawData = try Data(contentsOf: rawURL, options: .mappedIfSafe)
+                            let outputURL = try await persistence.prepareDevelopedFrameURL(for: frame.id)
+                            let didRender = try pipeline.render(
+                                rawDNGData: rawData,
+                                depthScene: frame.scene,
+                                outputURL: outputURL,
+                                film: film,
+                                lens: frame.lens,
+                                settings: frame.settings,
+                                meteredEV100: frame.meteredEV100,
+                                frameSeed: frame.grainSeed
+                            )
+                            if didRender {
+                                developedFrame = try await persistence.finalizeDevelopedFrame(
+                                    frameID: frame.id,
+                                    frameNumber: index + 1
+                                )
+                            } else {
+                                NSLog("Full-resolution RAW development failed for frame %d; using its scene backup.", index + 1)
+                                usedPreviewFallback = true
+                            }
+                        } catch {
+                            NSLog("Full-resolution RAW development failed for frame %d: %@", index + 1, String(describing: error))
+                            usedPreviewFallback = true
+                        }
+                    } else {
+                        usedPreviewFallback = true
+                    }
+                } catch {
+                    NSLog("Could not locate RAW DNG for frame %d: %@", index + 1, String(describing: error))
+                    usedPreviewFallback = true
+                }
+
+                if developedFrame == nil {
+                    guard let image = pipeline.render(
+                        scene: frame.scene,
+                        film: film,
+                        lens: frame.lens,
+                        settings: frame.settings,
+                        toggles: .allOn,
+                        meteredEV100: frame.meteredEV100,
+                        frameSeed: frame.grainSeed
+                    ) else {
+                        return nil
+                    }
+                    do {
+                        developedFrame = try await persistence.storeDevelopedFrame(
+                            image,
+                            frameID: frame.id,
+                            frameNumber: index + 1
+                        )
+                    } catch {
+                        NSLog("Could not store developed frame %d: %@", index + 1, String(describing: error))
+                        return nil
+                    }
+                }
+                guard let developedFrame else { return nil }
+                developedFrames.append(developedFrame)
                 progressContinuation.yield(Double(index + 1) / Double(frames.count))
             }
-            return developedFrames
+            return FilmDevelopmentResult(frames: developedFrames, usedPreviewFallback: usedPreviewFallback)
         }
 
         Task { @MainActor in
@@ -294,149 +420,281 @@ struct ContentView: View {
                 developmentProgress = progress
             }
 
-            guard let developedFrames = await renderTask.value,
-                  roll.installDevelopedFrames(developedFrames) else {
-                captureError = "The roll could not be developed. Your latent exposures are safe; try again."
+            guard let result = await renderTask.value,
+                  roll.installDevelopedFrames(result.frames) else {
+                captureError = "The roll could not be developed. Your exposures are still safe."
                 isDeveloping = false
                 activeSheet = nil
                 return
             }
-            developmentProgress = 1
+            if result.usedPreviewFallback {
+                photoSaveMessage = "Some photos used saved scene previews because full-resolution RAW was unavailable."
+            }
+            do {
+                try await rollPersistence.save(
+                    roll: roll,
+                    cameraID: selectedCameraID,
+                    lensID: selectedLensID,
+                    savedFrameIDs: savedFrameIDs
+                )
+            } catch {
+                NSLog("Could not persist the developed roll: %@", String(describing: error))
+                photoSaveMessage = "The roll developed, but its backup could not be saved."
+            }
             isDeveloping = false
-            selectedFilmID = roll.filmID
-            activeSheet = .darkroom
         }
-    }
-
-    private func startNewRoll() {
-        roll = FilmRoll(length: rollLength, filmID: selectedFilmID)
-        savedFrameIDs = []
-        activeSheet = nil
     }
 
     private func saveToPhotos(_ frames: [DevelopedFilmFrame]) {
-        guard !frames.isEmpty, !isSavingToPhotos else { return }
+        let framesToSave = frames.filter { !savedFrameIDs.contains($0.id) }
+        guard !framesToSave.isEmpty, !isSavingToPhotos else { return }
+        guard !framesToSave.contains(where: { frame in
+            guard let url = frame.fullResolutionFileURL else { return false }
+            return !FileManager.default.fileExists(atPath: url.path)
+        }) else {
+            photoSaveMessage = "A developed scan file is missing from this device. The roll backup was kept."
+            return
+        }
         isSavingToPhotos = true
         photoSaveMessage = nil
 
-        Task { @MainActor in
-            defer { isSavingToPhotos = false }
+        Task {
+            let authorization = await requestPhotoAddAuthorization()
+            guard authorization == .authorized || authorization == .limited else {
+                photoSaveMessage = "Allow Halide Roll to add photos in Settings before saving scans."
+                isSavingToPhotos = false
+                return
+            }
+
             do {
-                let status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
-                let granted: Bool
-                if status == .authorized || status == .limited {
-                    granted = true
-                } else if status == .notDetermined {
-                    granted = await PHPhotoLibrary.requestAuthorization(for: .addOnly) == .authorized
-                } else {
-                    granted = false
+                try await addFramesToPhotoLibrary(framesToSave)
+                savedFrameIDs.formUnion(framesToSave.map(\.id))
+                do {
+                    try await rollPersistence.save(
+                        roll: roll,
+                        cameraID: selectedCameraID,
+                        lensID: selectedLensID,
+                        savedFrameIDs: savedFrameIDs
+                    )
+                } catch {
+                    NSLog("Photos export succeeded, but saved status could not be persisted: %@", String(describing: error))
+                    photoSaveMessage = "The scans were saved to Photos, but their saved status could not be remembered."
                 }
-
-                guard granted else {
-                    photoSaveMessage = "Allow Halide Roll to add photos in Settings to save scans."
-                    return
+                if photoSaveMessage == nil {
+                    photoSaveMessage = "Saved \(framesToSave.count) scans to Photos."
                 }
+            } catch {
+                NSLog("Failed to save developed scans to Photos: %@", error.localizedDescription)
+                photoSaveMessage = "Could not save scans to Photos. Check Photos access in Settings and try again."
+            }
+            isSavingToPhotos = false
+        }
+    }
 
-                try await PHPhotoLibrary.shared().performChanges {
-                    for frame in frames {
+    private func requestPhotoAddAuthorization() async -> PHAuthorizationStatus {
+        await withCheckedContinuation { continuation in
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                continuation.resume(returning: status)
+            }
+        }
+    }
+
+    private func addFramesToPhotoLibrary(_ frames: [DevelopedFilmFrame]) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            PHPhotoLibrary.shared().performChanges {
+                for frame in frames {
+                    if let url = frame.fullResolutionFileURL {
+                        PHAssetCreationRequest.forAsset().addResource(with: .photo, fileURL: url, options: nil)
+                    } else {
                         PHAssetChangeRequest.creationRequestForAsset(from: UIImage(cgImage: frame.image))
                     }
                 }
-                savedFrameIDs.formUnion(frames.map(\.id))
-                photoSaveMessage = String(localized: "Saved \(frames.count) scan(s) to Photos.")
-            } catch {
-                photoSaveMessage = "Photos could not save these scans: \(error.localizedDescription)"
+            } completionHandler: { success, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else if success {
+                    continuation.resume()
+                } else {
+                    continuation.resume(throwing: PhotoLibrarySaveError.changeNotApplied)
+                }
             }
         }
+    }
+
+    private func startNewRoll() async {
+        guard !isPreparingNewRoll else { return }
+        isPreparingNewRoll = true
+        defer { isPreparingNewRoll = false }
+        do {
+            try await rollPersistence.clear()
+        } catch {
+            NSLog("Could not clear the previous roll backup: %@", String(describing: error))
+            captureError = "The previous roll backup could not be cleared; it remains on this device."
+            return
+        }
+        selectedFilmID = roll.filmID
+        roll = FilmRoll(length: rollLength, filmID: selectedFilmID)
+        savedFrameIDs.removeAll()
+        photoSaveMessage = nil
+        captureError = nil
     }
 }
 
 private struct CameraHeaderView: View {
-    let status: String
+    let status: LocalizedStringResource
     let debugAction: () -> Void
 
     var body: some View {
-        HStack(alignment: .center) {
-            VStack(alignment: .leading, spacing: 3) {
+        ZStack(alignment: .trailing) {
+            VStack(spacing: 3) {
                 Text("HALIDE ROLL")
-                    .font(.system(.title3, design: .rounded, weight: .bold))
-                    .tracking(2.1)
-                Text(status.uppercased())
-                    .font(.caption2.monospaced().weight(.medium))
-                    .foregroundStyle(.white.opacity(0.55))
+                    .font(.caption.monospaced().weight(.semibold))
+                    .tracking(3)
+                    .foregroundStyle(.secondary)
+                Text(status)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.white.opacity(0.65))
             }
-            Spacer()
+            .frame(maxWidth: .infinity)
+
             Button(action: debugAction) {
                 Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 16, weight: .medium))
-                    .frame(width: 38, height: 38)
-                    .background(.white.opacity(0.07), in: Circle())
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Open effect Debug Lab")
+            .foregroundStyle(.white.opacity(0.75))
+            .accessibilityLabel("Debug Lab")
         }
-        .foregroundStyle(.white)
+    }
+}
+
+private struct EffectDebugView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var toggles: EffectToggles
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Preview") {
+                    Text("Debug toggles apply to the live preview only. Captured rolls use the full pipeline.", comment: "Explains that effect switches are for preview inspection and do not change captured film development.")
+                }
+
+                Section("Lens") {
+                    Toggle("Enable lens effects", isOn: $toggles.lensEffects)
+                    Toggle("Distortion", isOn: $toggles.distortion)
+                        .disabled(!toggles.lensEffects)
+                    Toggle("Corner softness", isOn: $toggles.cornerSoftness)
+                        .disabled(!toggles.lensEffects)
+                    Toggle("Vignetting", isOn: $toggles.vignetting)
+                        .disabled(!toggles.lensEffects)
+                    Toggle("Chromatic aberration", isOn: $toggles.chromaticAberration)
+                        .disabled(!toggles.lensEffects)
+                    Toggle("Flare and bloom", isOn: $toggles.flareAndBloom)
+                        .disabled(!toggles.lensEffects)
+                }
+
+                Section("Aperture") {
+                    Toggle("Enable aperture effects", isOn: $toggles.apertureEffects)
+                    Toggle("Depth of field and bokeh", isOn: $toggles.depthOfField)
+                        .disabled(!toggles.apertureEffects)
+                    Toggle("Starbursts", isOn: $toggles.starbursts)
+                        .disabled(!toggles.apertureEffects)
+                }
+
+                Section("Shutter") {
+                    Toggle("Enable shutter effects", isOn: $toggles.shutterEffects)
+                    Toggle("Motion blur", isOn: $toggles.motionBlur)
+                        .disabled(!toggles.shutterEffects)
+                }
+
+                Section("Film") {
+                    Toggle("Film exposure", isOn: $toggles.filmExposure)
+                    Toggle("Halation", isOn: $toggles.halation)
+                    Toggle("Film response", isOn: $toggles.filmResponse)
+                    Toggle("Reciprocity failure", isOn: $toggles.reciprocityFailure)
+                    Toggle("Color crosstalk", isOn: $toggles.crosstalk)
+                    Toggle("Grain", isOn: $toggles.grain)
+                    Toggle("Development and scan", isOn: $toggles.developmentAndScan)
+                }
+            }
+            .navigationTitle("Debug Lab")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Enable All") { toggles = .allOn }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
     }
 }
 
 private struct CameraViewfinderSection: View {
     let session: AVCaptureSession
     let isSimulator: Bool
-    let processedImage: CGImage?
+    let previewRenderer: FilmPreviewRenderer
     let simulatorImage: CGImage?
     let viewfinderCoverage: Double
 
     var body: some View {
+        let processedImage = previewRenderer.image
         ZStack {
-            RoundedRectangle(cornerRadius: 13)
-                .fill(Color(red: 0.025, green: 0.03, blue: 0.028))
-            if isSimulator, let simulatorImage {
-                Image(decorative: simulatorImage, scale: 1)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(maxWidth: .infinity)
-                    .clipped()
-            } else if let processedImage {
+            Color.black
+            if let processedImage {
                 Image(decorative: processedImage, scale: 1)
                     .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(maxWidth: .infinity)
-                    .clipped()
+                    .scaledToFill()
+            } else if isSimulator, let simulatorImage {
+                Image(decorative: simulatorImage, scale: 1)
+                    .resizable()
+                    .scaledToFill()
             } else {
-                ProgressView().tint(.white.opacity(0.7))
+                CameraPreviewView(session: session)
             }
-            RoundedRectangle(cornerRadius: 5)
-                .stroke(.white.opacity(0.36), lineWidth: 1)
-                .padding(10)
-                .padding(.horizontal, CGFloat((1 - viewfinderCoverage) * 30))
-            VStack {
-                HStack {
-                    Circle().fill(.red.opacity(0.85)).frame(width: 6, height: 6)
-                    Text("LIVE")
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    Spacer()
-                    Image(systemName: "sun.max")
-                        .font(.system(size: 10, weight: .medium))
-                }
-                Spacer()
-                HStack {
-                    Text("35MM · NEGATIVE PREVIEW")
-                        .font(.system(size: 8, weight: .medium, design: .monospaced))
-                    Spacer()
-                    Image(systemName: "viewfinder")
-                        .font(.system(size: 12))
-                }
-            }
-            .foregroundStyle(.white.opacity(0.8))
-            .padding(15)
+            ViewfinderGrid()
+                .stroke(.white.opacity(0.25), lineWidth: 0.6)
+                .padding(12)
+                .accessibilityHidden(true)
+            ViewfinderCoverageGuide(coverage: viewfinderCoverage)
+                .stroke(.white.opacity(0.6), style: StrokeStyle(lineWidth: 0.8, dash: [5, 4]))
+                .padding(12)
+                .accessibilityHidden(true)
         }
-        .frame(height: 238)
-        .clipShape(RoundedRectangle(cornerRadius: 13))
-        .overlay {
-            RoundedRectangle(cornerRadius: 13)
-                .stroke(.white.opacity(0.12), lineWidth: 1)
+        .aspectRatio(
+            processedImage.map { CGFloat($0.width) / CGFloat($0.height) } ?? 3.0 / 2.0,
+            contentMode: .fit
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.white.opacity(0.18), lineWidth: 1))
+        .accessibilityLabel("Camera viewfinder")
+    }
+}
+
+private struct ViewfinderGrid: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        for fraction in [1.0 / 3.0, 2.0 / 3.0] {
+            path.move(to: CGPoint(x: rect.width * fraction, y: 0))
+            path.addLine(to: CGPoint(x: rect.width * fraction, y: rect.height))
+            path.move(to: CGPoint(x: 0, y: rect.height * fraction))
+            path.addLine(to: CGPoint(x: rect.width, y: rect.height * fraction))
         }
-        .accessibilityLabel("Processed live film viewfinder")
+        return path
+    }
+}
+
+private struct ViewfinderCoverageGuide: Shape {
+    let coverage: Double
+
+    func path(in rect: CGRect) -> Path {
+        let scale = CGFloat(min(1, max(0, coverage)))
+        let size = CGSize(width: rect.width * scale, height: rect.height * scale)
+        let origin = CGPoint(x: (rect.width - size.width) / 2, y: (rect.height - size.height) / 2)
+        return Path(roundedRect: CGRect(origin: origin, size: size), cornerRadius: 2)
     }
 }
 
@@ -455,122 +713,59 @@ private struct GearSelectionSection: View {
     private var selectedFilm: FilmStock { films.first { $0.id == selectedFilmID } ?? films[0] }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            HStack {
-                SectionEyebrow(title: "LOADOUT")
-                Spacer()
-                if isLocked {
-                    Label("ROLL LOADED", systemImage: "lock.fill")
-                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.55))
-                }
-            }
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
+            SectionEyebrow(title: "LOAD YOUR CAMERA")
+            HStack(spacing: 6) {
                 Menu {
-                    ForEach(cameras) { camera in
-                        Button {
-                            selectedCameraID = camera.id
-                            onCameraChanged(camera)
-                        } label: {
-                            Label(camera.name, systemImage: camera.id == selectedCameraID ? "checkmark" : "camera")
+                    Picker("Camera", selection: $selectedCameraID) {
+                        ForEach(cameras) { camera in
+                            Text(camera.name).tag(camera.id)
                         }
                     }
                 } label: {
-                    GearPickerTile(title: "BODY", value: selectedCamera.name, accentHex: selectedCamera.accentHex)
+                    GearValueControl(title: "BODY", value: selectedCamera.name, systemImage: "camera.fill")
                 }
-                .disabled(isLocked)
+                .onChange(of: selectedCameraID) { _, cameraID in
+                    if let camera = cameras.first(where: { $0.id == cameraID }) {
+                        onCameraChanged(camera)
+                    }
+                }
 
                 Menu {
-                    ForEach(lenses) { lens in
-                        Button {
-                            selectedLensID = lens.id
-                        } label: {
-                            Label(lens.name, systemImage: lens.id == selectedLensID ? "checkmark" : "camera.macro")
+                    Picker("Lens", selection: $selectedLensID) {
+                        ForEach(lenses) { lens in
+                            Text(lens.name).tag(lens.id)
                         }
                     }
                 } label: {
-                    GearPickerTile(title: "LENS", value: selectedLens.name, accentHex: selectedCamera.accentHex)
+                    GearValueControl(title: "LENS", value: selectedLens.name, systemImage: "camera.aperture")
                 }
-                .disabled(isLocked)
-            }
-            Menu {
-                ForEach(films) { film in
-                    Button {
-                        selectedFilmID = film.id
-                    } label: {
-                        Label(film.name, systemImage: film.id == selectedFilmID ? "checkmark" : "film")
+
+                Menu {
+                    Picker("Film Stock", selection: $selectedFilmID) {
+                        ForEach(films) { film in
+                            Text(film.name).tag(film.id)
+                        }
                     }
+                } label: {
+                    GearValueControl(title: "FILM", value: selectedFilm.code, systemImage: "film")
                 }
-            } label: {
-                HStack(spacing: 10) {
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(Color(hex: selectedFilm.accentHex))
-                        .frame(width: 4, height: 29)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("FILM STOCK")
-                            .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.48))
-                        Text(selectedFilm.name)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
-                    Spacer()
-                    Text("ISO \(selectedFilm.baseISO)")
-                        .font(.caption.monospaced().weight(.medium))
-                        .foregroundStyle(.white.opacity(0.7))
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.45))
-                }
-                .padding(.horizontal, 10)
-                .frame(maxWidth: .infinity, minHeight: 48)
-                .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
             }
             .disabled(isLocked)
             if isLocked {
-                Text("Develop this roll, then load a new one to change equipment.")
+                Text("Gear is locked after the first exposure. Develop this roll, then load a new one to change equipment.", comment: "Explanation shown when the camera, lens, and film selectors are disabled after a roll has started.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-    }
-}
-
-private struct GearPickerTile: View {
-    let title: String
-    let value: String
-    let accentHex: String
-
-    var body: some View {
-        HStack(spacing: 8) {
-            RoundedRectangle(cornerRadius: 2)
-                .fill(Color(hex: accentHex))
-                .frame(width: 4, height: 28)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.48))
-                Text(value)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            Spacer(minLength: 0)
-            Image(systemName: "chevron.down")
-                .font(.system(size: 9, weight: .bold))
-                .foregroundStyle(.white.opacity(0.45))
-        }
-        .padding(.horizontal, 9)
-        .frame(maxWidth: .infinity, minHeight: 48)
-        .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 8))
     }
 }
 
 private struct ExposureControlSection: View {
     @Binding var settings: CameraSettings
     let lens: LensProfile
-    let meteredEV100: Float
+    let camera: CameraController
     let supportsManualFocus: Bool
 
     private var focusDistanceBinding: Binding<Double> {
@@ -581,29 +776,40 @@ private struct ExposureControlSection: View {
     }
 
     private var focusDistanceRange: ClosedRange<Double> {
-        Double(lens.minFocusDistanceM)...12.0
+        Double(max(lens.minFocusDistanceM, 0.1))...15.0
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SectionEyebrow(title: "EXPOSURE")
-            HStack(spacing: 8) {
+        let meteredEV100 = camera.meteredEV100
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                SectionEyebrow(title: "EXPOSURE")
+                Spacer()
+                Text("METER EV \(meteredEV100, format: .number.precision(.fractionLength(1)))")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.white.opacity(0.65))
+            }
+            HStack(spacing: 6) {
                 Menu {
-                    ForEach(settings.apertureOptions(for: lens), id: \.self) { value in
-                        Button("f/\(value, format: .number.precision(.fractionLength(1)))") {
-                            settings.aperture = value
+                    Picker("Aperture", selection: $settings.aperture) {
+                        ForEach(ExposureScale.apertures.filter { $0 >= lens.maxAperture && $0 <= lens.minAperture }, id: \.self) { value in
+                            Text(ExposureScale.formatAperture(value)).tag(value)
                         }
                     }
                 } label: {
-                    GearValueControl(title: "APERTURE", value: "f/\(settings.aperture, format: .number.precision(.fractionLength(1)))")
+                    GearValueControl(title: "APERTURE", value: ExposureScale.formatAperture(settings.aperture))
                 }
+
                 Menu {
-                    ForEach(ExposureScale.shutterSpeeds, id: \.self) { value in
-                        Button(ExposureScale.shutterLabel(value)) { settings.shutterSeconds = value }
+                    Picker("Shutter Speed", selection: $settings.shutterSeconds) {
+                        ForEach(ExposureScale.shutterSeconds, id: \.self) { value in
+                            Text(ExposureScale.formatShutter(value)).tag(value)
+                        }
                     }
                 } label: {
-                    GearValueControl(title: "SHUTTER", value: ExposureScale.shutterLabel(settings.shutterSeconds))
+                    GearValueControl(title: "SHUTTER", value: ExposureScale.formatShutter(settings.shutterSeconds))
                 }
+
                 Menu {
                     Picker("ISO", selection: $settings.iso) {
                         ForEach(ExposureScale.isos, id: \.self) { value in
@@ -642,17 +848,22 @@ private struct FilmTransportSection: View {
     let frameCount: Int
     let remainingFrames: Int
     let isFull: Bool
+    let canDevelop: Bool
     let isDeveloped: Bool
+    let canCapture: Bool
     let isCapturing: Bool
     let isWinding: Bool
+    let isRestoringRoll: Bool
+    let isPreparingNewRoll: Bool
     let isDeveloping: Bool
     let canChangeLength: Bool
     let captureAction: () -> Void
     let developAction: () -> Void
     let newRollAction: () -> Void
+    @State private var showingNewRollConfirmation = false
 
     var body: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 7) {
             HStack {
                 SectionEyebrow(title: "35MM ROLL")
                 Spacer()
@@ -665,8 +876,17 @@ private struct FilmTransportSection: View {
                 .disabled(!canChangeLength)
             }
 
+            ProgressView(value: Double(frameCount), total: Double(length.rawValue))
+                .tint(Color(red: 0.68, green: 0.35, blue: 0.17))
+                .accessibilityLabel("Film roll progress")
+
             HStack(alignment: .center) {
                 VStack(alignment: .leading, spacing: 4) {
+                    if isRestoringRoll {
+                        Text("RESTORING SAVED ROLL…")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
                     Text("FRAME \(min(frameCount + 1, length.rawValue)) / \(length.rawValue)")
                         .font(.caption.monospaced().weight(.semibold))
                     Text("\(remainingFrames) exposures remaining")
@@ -676,37 +896,68 @@ private struct FilmTransportSection: View {
                 Spacer()
                 Button(action: captureAction) {
                     ZStack {
-                        Circle().fill(.white).frame(width: 62, height: 62)
-                        Circle().strokeBorder(.black.opacity(0.75), lineWidth: 2).frame(width: 52, height: 52)
+                        Circle().fill(.white).frame(width: 54, height: 54)
+                        Circle().strokeBorder(.black.opacity(0.75), lineWidth: 2).frame(width: 44, height: 44)
                         if isCapturing { ProgressView().tint(.black) }
                     }
                 }
                 .buttonStyle(.plain)
-                .disabled(isCapturing || isFull || isDeveloped)
+                .disabled(isRestoringRoll || isCapturing || isFull || isDeveloped || !canCapture)
                 .accessibilityLabel("Take photo")
                 FilmAdvanceLever(isAdvancing: isWinding)
             }
 
-            if isFull && !isDeveloped {
-                Button(action: developAction) {
-                    Label(isDeveloping ? "DEVELOPING ROLL" : "DEVELOP ROLL", systemImage: "drop.fill")
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 11)
+            if !canCapture && !isRestoringRoll {
+                Text("The camera is unavailable. Check camera access and try again.", comment: "Explains why the shutter button is disabled when the camera cannot capture.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if canDevelop {
+                VStack(spacing: 6) {
+                    Button(action: developAction) {
+                        Label(isDeveloping ? "DEVELOPING PHOTOS" : "DEVELOP PHOTOS", systemImage: "drop.fill")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color(red: 0.68, green: 0.35, blue: 0.17))
+                    .disabled(isDeveloping || isRestoringRoll)
+
+                    Text(isFull
+                         ? "Your roll is full and ready to develop."
+                         : "Develop now, or keep shooting until the roll is full.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Color(red: 0.68, green: 0.35, blue: 0.17))
-                .disabled(isDeveloping)
             } else if isDeveloped {
-                Button("LOAD A NEW ROLL", action: newRollAction)
-                    .frame(maxWidth: .infinity)
-                    .buttonStyle(.bordered)
+                Button("LOAD A NEW ROLL") {
+                    showingNewRollConfirmation = true
+                }
+                .frame(maxWidth: .infinity)
+                .buttonStyle(.bordered)
+                .disabled(isPreparingNewRoll)
+                .confirmationDialog(
+                    "Load a new roll?",
+                    isPresented: $showingNewRollConfirmation,
+                    titleVisibility: .visible
+                ) {
+                    Button("Load New Roll", role: .destructive, action: newRollAction)
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text(
+                        "Starting a new roll deletes this roll's local RAW originals and developed scans. Copies exported to Photos are not deleted.",
+                        comment: "Warns that loading a new roll permanently removes this roll's local files but does not remove Photos exports."
+                    )
+                }
             } else {
-                Text("Photos stay hidden until the roll is developed.")
+                Text("Take your first photo to unlock developing.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
         }
-        .padding(14)
+        .padding(11)
         .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 10))
     }
 }
@@ -827,3 +1078,233 @@ private struct DarkroomProgressView: View {
                 ProgressView(value: progress)
                     .tint(Color(red: 0.93, green: 0.43, blue: 0.22))
                     .frame(maxWidth: 280)
+                    .accessibilityLabel("Roll development progress")
+                Text("FRAME \(completedFrames) OF \(frameCount)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.white.opacity(0.7))
+                Text("Your photographs stay hidden until development is complete.")
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.65))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(28)
+        }
+    }
+}
+
+private struct GearValueControl: View {
+    let title: String
+    let value: String
+    let systemImage: String?
+
+    init(title: String, value: String, systemImage: String? = nil) {
+        self.title = title
+        self.value = value
+        self.systemImage = systemImage
+    }
+
+    var body: some View {
+        HStack(spacing: systemImage == nil ? 0 : 6) {
+            if let systemImage {
+                Image(systemName: systemImage)
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.72))
+                    .frame(width: 19)
+                    .accessibilityHidden(true)
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                Text(title)
+                    .font(.system(.caption2, design: .monospaced).weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                Text(value)
+                    .font(.system(.caption, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
+        .contentShape(RoundedRectangle(cornerRadius: 7))
+    }
+}
+
+private struct SectionEyebrow: View {
+    let title: LocalizedStringResource
+
+    var body: some View {
+        Text(title)
+            .font(.caption.monospaced().weight(.semibold))
+            .tracking(1.2)
+            .foregroundStyle(.white.opacity(0.65))
+    }
+}
+
+#Preview {
+    ContentView()
+}
+private struct TimedPreviewScene: Sendable {
+    let scene: SyntheticLinearScene
+    let timestamp: TimeInterval
+}
+
+private struct FilmPreviewRequest: Sendable {
+    let scene: SyntheticLinearScene
+    let temporalScenes: [SyntheticLinearScene]
+    let film: FilmStock
+    let lens: LensProfile
+    let settings: CameraSettings
+    let toggles: EffectToggles
+    let meteredEV100: Float
+    let frameSeed: Float
+    let motionVector: SIMD2<Float>
+}
+
+@MainActor
+@Observable
+private final class FilmPreviewRenderer {
+    @ObservationIgnored private let pipeline = MetalFilmPipeline()
+    @ObservationIgnored private var isRendering = false
+    @ObservationIgnored private var pendingRequest: FilmPreviewRequest?
+    @ObservationIgnored private var recentPreviewScenes: [TimedPreviewScene] = []
+    @ObservationIgnored private var lastStoredFrameID: UInt64?
+    @ObservationIgnored private var lastStoredFrameTime: TimeInterval = 0
+    private(set) var image: CGImage?
+    func render(
+        scene: SyntheticLinearScene,
+        film: FilmStock,
+        lens: LensProfile,
+        settings: CameraSettings,
+        toggles: EffectToggles,
+        meteredEV100: Float,
+        frameSeed: Float,
+        motionVector: SIMD2<Float>,
+        sourceFrameID: UInt64,
+        hasLiveCameraFrame: Bool
+    ) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if hasLiveCameraFrame {
+            if lastStoredFrameID != sourceFrameID, now - lastStoredFrameTime >= 0.1 {
+                let historyScene = SyntheticLinearScene(
+                    width: scene.width,
+                    height: scene.height,
+                    rgbaFloat32: scene.rgbaFloat32,
+                    depthMeters: []
+                )
+                recentPreviewScenes.append(TimedPreviewScene(scene: historyScene, timestamp: now))
+                recentPreviewScenes.removeAll { now - $0.timestamp > 1.0 }
+                if recentPreviewScenes.count > 10 {
+                    recentPreviewScenes.removeFirst(recentPreviewScenes.count - 10)
+                }
+                lastStoredFrameID = sourceFrameID
+                lastStoredFrameTime = now
+            }
+        } else {
+            recentPreviewScenes.removeAll(keepingCapacity: true)
+            lastStoredFrameID = nil
+            lastStoredFrameTime = 0
+        }
+
+        let eligibleHistory = hasLiveCameraFrame && settings.shutterSeconds >= 0.1
+            ? recentPreviewScenes.filter {
+                let age = now - $0.timestamp
+                return age >= 0 && age <= Double(settings.shutterSeconds)
+            }
+            : []
+        let historyLimit = min(5, max(1, Int(ceil(Double(settings.shutterSeconds) / 0.1))))
+        let temporalScenes: [SyntheticLinearScene]
+        if eligibleHistory.count <= historyLimit {
+            temporalScenes = eligibleHistory.map(\.scene)
+        } else if historyLimit == 1 {
+            temporalScenes = eligibleHistory.suffix(1).map(\.scene)
+        } else {
+            temporalScenes = (0..<historyLimit).map { index in
+                let sourceIndex = index * (eligibleHistory.count - 1) / (historyLimit - 1)
+                return eligibleHistory[sourceIndex].scene
+            }
+        }
+
+        pendingRequest = FilmPreviewRequest(
+            scene: scene,
+            temporalScenes: temporalScenes,
+            film: film,
+            lens: lens,
+            settings: settings,
+            toggles: toggles,
+            meteredEV100: meteredEV100,
+            frameSeed: frameSeed,
+            motionVector: motionVector
+        )
+        renderPendingRequest()
+    }
+
+    private func renderPendingRequest() {
+        guard !isRendering, let request = pendingRequest else { return }
+        pendingRequest = nil
+        isRendering = true
+        let pipeline = pipeline
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let renderedImage = pipeline.render(
+                scene: request.scene,
+                film: request.film,
+                lens: request.lens,
+                settings: request.settings,
+                toggles: request.toggles,
+                meteredEV100: request.meteredEV100,
+                frameSeed: request.frameSeed,
+                motionVector: request.motionVector,
+                temporalScenes: request.temporalScenes
+            )
+            await self?.finishRendering(renderedImage)
+        }
+    }
+
+    private func finishRendering(_ renderedImage: CGImage?) {
+        if pendingRequest == nil {
+            image = renderedImage
+        }
+        isRendering = false
+        renderPendingRequest()
+    }
+}
+
+struct CameraPreviewView: UIViewRepresentable {
+    let session: AVCaptureSession
+
+    func makeUIView(context: Context) -> CameraPreviewContainer {
+        let view = CameraPreviewContainer()
+        view.previewLayer.session = session
+        view.previewLayer.videoGravity = .resizeAspectFill
+        return view
+    }
+
+    func updateUIView(_ uiView: CameraPreviewContainer, context: Context) {
+        if uiView.previewLayer.session !== session {
+            uiView.previewLayer.session = session
+        }
+    }
+}
+
+final class CameraPreviewContainer: UIView {
+    let previewLayer = AVCaptureVideoPreviewLayer()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        layer.addSublayer(previewLayer)
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        layer.addSublayer(previewLayer)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        previewLayer.frame = bounds
+    }
+}

@@ -4,6 +4,28 @@ import simd
 
 /// Generates a rich HDR linear floating-point scene and matching depth map (meters)
 /// for Simulator capture, Debug Lab toggling, and automated pipeline testing.
+nonisolated struct LinearDepthMap: Sendable {
+    let width: Int
+    let height: Int
+    let depthMeters: [Float]
+
+    func resized(width targetWidth: Int, height targetHeight: Int, fallbackMeters: Float) -> [Float]? {
+        guard width > 0, height > 0, targetWidth > 0, targetHeight > 0,
+              depthMeters.count == width * height else { return nil }
+
+        var result = [Float](repeating: fallbackMeters, count: targetWidth * targetHeight)
+        for y in 0..<targetHeight {
+            let sourceY = min(height - 1, y * height / targetHeight)
+            for x in 0..<targetWidth {
+                let sourceX = min(width - 1, x * width / targetWidth)
+                let depth = depthMeters[sourceY * width + sourceX]
+                result[y * targetWidth + x] = depth.isFinite && depth > 0 ? depth : fallbackMeters
+            }
+        }
+        return result
+    }
+}
+
 nonisolated struct SyntheticLinearScene: Sendable {
     let width: Int
     let height: Int
@@ -11,6 +33,17 @@ nonisolated struct SyntheticLinearScene: Sendable {
     let rgbaFloat32: [Float]
     /// Depth in meters per pixel (0.6m foreground ... 12.0m distant sky/neon).
     let depthMeters: [Float]
+
+    func replacingDepthMap(_ depthMap: LinearDepthMap?, fallbackMeters: Float) -> SyntheticLinearScene {
+        let resizedDepth = depthMap?.resized(width: width, height: height, fallbackMeters: fallbackMeters)
+            ?? [Float](repeating: fallbackMeters, count: width * height)
+        return SyntheticLinearScene(
+            width: width,
+            height: height,
+            rgbaFloat32: rgbaFloat32,
+            depthMeters: resizedDepth
+        )
+    }
 
     var meanLuminance: Float {
         var sum: Double = 0

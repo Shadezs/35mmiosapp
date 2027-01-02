@@ -89,6 +89,46 @@ actor FilmRollPersistence {
         try encoder.encode(archive).write(to: directory.appendingPathComponent(manifestName), options: .atomic)
     }
 
+    func saveRawDNG(_ data: Data, for frameID: UUID) throws {
+        let directory = try rollDirectory(createIfNeeded: true)
+        try data.write(to: rawFileURL(for: frameID, in: directory), options: .atomic)
+    }
+
+    func rawDNGURL(for frameID: UUID) throws -> URL? {
+        let directory = try rollDirectory(createIfNeeded: false)
+        let url = rawFileURL(for: frameID, in: directory)
+        return fileManager.fileExists(atPath: url.path) ? url : nil
+    }
+
+    func prepareDevelopedFrameURL(for frameID: UUID) throws -> URL {
+        let directory = try rollDirectory(createIfNeeded: true)
+        return imageURL(for: frameID, in: directory)
+    }
+
+    func finalizeDevelopedFrame(frameID: UUID, frameNumber: Int) throws -> DevelopedFilmFrame {
+        let directory = try rollDirectory(createIfNeeded: false)
+        let url = imageURL(for: frameID, in: directory)
+        guard let thumbnail = Self.thumbnail(at: url) else {
+            throw PersistenceError.imageDecodingFailed
+        }
+        return DevelopedFilmFrame(
+            id: frameID,
+            image: thumbnail,
+            frameNumber: frameNumber,
+            fullResolutionFileURL: url
+        )
+    }
+
+    func storeDevelopedFrame(
+        _ image: CGImage,
+        frameID: UUID,
+        frameNumber: Int
+    ) throws -> DevelopedFilmFrame {
+        let url = try prepareDevelopedFrameURL(for: frameID)
+        try Self.jpegData(from: image).write(to: url, options: .atomic)
+        return try finalizeDevelopedFrame(frameID: frameID, frameNumber: frameNumber)
+    }
+
     func restore() throws -> RestoredFilmRoll? {
         let directory = try rollDirectory(createIfNeeded: false)
         let manifestURL = directory.appendingPathComponent(manifestName)
@@ -98,7 +138,7 @@ actor FilmRollPersistence {
         guard archive.schemaVersion == 1 else { throw PersistenceError.unsupportedVersion }
         guard archive.frames.count <= archive.length.rawValue,
               Set(archive.frames.map(\.id)).count == archive.frames.count,
-              !archive.isDeveloped || archive.frames.count == archive.length.rawValue else {
+              !archive.isDeveloped || !archive.frames.isEmpty else {
             throw PersistenceError.invalidArchive
         }
 
@@ -122,11 +162,17 @@ actor FilmRollPersistence {
             developedFrames.reserveCapacity(archive.frames.count)
             for (index, frame) in archive.frames.enumerated() {
                 let url = imageURL(for: frame.id, in: directory)
-                guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-                      let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                guard let image = Self.thumbnail(at: url) else {
                     throw PersistenceError.imageDecodingFailed
                 }
-                developedFrames.append(DevelopedFilmFrame(id: frame.id, image: image, frameNumber: index + 1))
+                developedFrames.append(
+                    DevelopedFilmFrame(
+                        id: frame.id,
+                        image: image,
+                        frameNumber: index + 1,
+                        fullResolutionFileURL: url
+                    )
+                )
             }
             guard roll.installDevelopedFrames(developedFrames) else { throw PersistenceError.invalidArchive }
         }
@@ -165,6 +211,10 @@ actor FilmRollPersistence {
 
     private func imageURL(for id: UUID, in directory: URL) -> URL {
         directory.appendingPathComponent("scan-\(id.uuidString).jpg")
+    }
+
+    private func rawFileURL(for id: UUID, in directory: URL) -> URL {
+        directory.appendingPathComponent("raw-\(id.uuidString).dng")
     }
 
     private static func encodeScene(_ scene: SyntheticLinearScene) throws -> Data {
@@ -255,5 +305,19 @@ actor FilmRollPersistence {
         )
         guard CGImageDestinationFinalize(destination) else { throw PersistenceError.imageEncodingFailed }
         return data as Data
+    }
+
+    private static func thumbnail(at url: URL) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(
+            source,
+            0,
+            [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 640,
+                kCGImageSourceShouldCacheImmediately: true
+            ] as CFDictionary
+        )
     }
 }

@@ -85,7 +85,12 @@ final class MetalFilmPipeline: @unchecked Sendable {
         } else if let dev {
             let opts = MTLCompileOptions()
             opts.mathMode = .fast
-            self.library = try? dev.makeLibrary(source: FilmPipelineShaderSource.metalSource, options: opts)
+            do {
+                self.library = try dev.makeLibrary(source: FilmPipelineShaderSource.metalSource, options: opts)
+            } catch {
+                NSLog("Halide Roll could not compile its Metal film shader: %@", String(describing: error))
+                self.library = nil
+            }
         } else {
             self.library = nil
         }
@@ -99,8 +104,14 @@ final class MetalFilmPipeline: @unchecked Sendable {
 
     private func buildPipelines() {
         guard let device, let library else { return }
-        if let fn = library.makeFunction(name: "filmStage1Develop") {
-            stage1Pipeline = try? device.makeComputePipelineState(function: fn)
+        guard let function = library.makeFunction(name: "filmStage1Develop") else {
+            NSLog("Halide Roll could not find the film development Metal kernel.")
+            return
+        }
+        do {
+            stage1Pipeline = try device.makeComputePipelineState(function: function)
+        } catch {
+            NSLog("Halide Roll could not create its Metal film pipeline: %@", String(describing: error))
         }
     }
 
@@ -186,27 +197,8 @@ final class MetalFilmPipeline: @unchecked Sendable {
 
     /// Decodes a Bayer RAW DNG (or processed image data) linearly using CIRAWFilter.
     func decodeLinearScene(from imageData: Data, maxDimension: Int = 1024) -> SyntheticLinearScene? {
-        var linearCI: CIImage?
-        if let rawFilter = CIRAWFilter(imageData: imageData, identifierHint: nil) {
-            rawFilter.boostAmount = 0.0
-            rawFilter.boostShadowAmount = 0.0
-            rawFilter.localToneMapAmount = 0.0
-            rawFilter.exposure = 0.0
-            rawFilter.baselineExposure = 0.0
-            rawFilter.isLensCorrectionEnabled = false
-            rawFilter.isGamutMappingEnabled = false
-            if rawFilter.isColorNoiseReductionSupported {
-                rawFilter.colorNoiseReductionAmount = 0.0
-            }
-            if rawFilter.isLuminanceNoiseReductionSupported {
-                rawFilter.luminanceNoiseReductionAmount = 0.0
-            }
-            let native = rawFilter.nativeSize
-            if max(native.width, native.height) > CGFloat(maxDimension) {
-                rawFilter.scaleFactor = Float(CGFloat(maxDimension) / max(native.width, native.height))
-            }
-            linearCI = rawFilter.outputImage
-        } else if let ci = CIImage(data: imageData) {
+        var linearCI = linearRawImage(from: imageData, maxDimension: maxDimension)
+        if linearCI == nil, let ci = CIImage(data: imageData) {
             let maxSide = max(ci.extent.width, ci.extent.height)
             let scale = maxSide > CGFloat(maxDimension) ? CGFloat(maxDimension) / maxSide : 1.0
             linearCI = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
@@ -235,6 +227,30 @@ final class MetalFilmPipeline: @unchecked Sendable {
             rgbaFloat32: floats,
             depthMeters: [Float](repeating: 2.0, count: width * height)
         )
+    }
+
+    private func linearRawImage(from imageData: Data, maxDimension: Int?) -> CIImage? {
+        guard let rawFilter = CIRAWFilter(imageData: imageData, identifierHint: nil) else { return nil }
+        rawFilter.boostAmount = 0.0
+        rawFilter.boostShadowAmount = 0.0
+        rawFilter.localToneMapAmount = 0.0
+        rawFilter.exposure = 0.0
+        rawFilter.baselineExposure = 0.0
+        rawFilter.isLensCorrectionEnabled = false
+        rawFilter.isGamutMappingEnabled = false
+        if rawFilter.isColorNoiseReductionSupported {
+            rawFilter.colorNoiseReductionAmount = 0.0
+        }
+        if rawFilter.isLuminanceNoiseReductionSupported {
+            rawFilter.luminanceNoiseReductionAmount = 0.0
+        }
+        if let maxDimension {
+            let native = rawFilter.nativeSize
+            if max(native.width, native.height) > CGFloat(maxDimension) {
+                rawFilter.scaleFactor = Float(CGFloat(maxDimension) / max(native.width, native.height))
+            }
+        }
+        return rawFilter.outputImage
     }
 
     func render(
@@ -348,6 +364,137 @@ final class MetalFilmPipeline: @unchecked Sendable {
         return SyntheticSceneGenerator.makeCGImage(rgba8: outBytes, width: w, height: h)
     }
 
+    func render(
+        rawDNGData: Data,
+        depthScene: SyntheticLinearScene,
+        outputURL: URL,
+        film: FilmStock,
+        lens: LensProfile,
+        settings: CameraSettings,
+        meteredEV100: Float,
+        frameSeed: Float
+    ) throws -> Bool {
+        guard let device,
+              let commandQueue,
+              let pipeline = stage1Pipeline,
+              let image = linearRawImage(from: rawDNGData, maxDimension: nil) else {
+            return false
+        }
+
+        let extent = image.extent.integral
+        let width = Int(extent.width)
+        let height = Int(extent.height)
+        let (pixelCount, pixelOverflow) = width.multipliedReportingOverflow(by: height)
+        guard !pixelOverflow, width > 0, height > 0 else { return false }
+
+        let inputDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        inputDescriptor.usage = [.shaderRead]
+        inputDescriptor.storageMode = .private
+
+        let hasDepth = depthScene.depthMeters.count == depthScene.width * depthScene.height
+        let depthWidth = hasDepth ? depthScene.width : 1
+        let depthHeight = hasDepth ? depthScene.height : 1
+        let depthDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r32Float,
+            width: depthWidth,
+            height: depthHeight,
+            mipmapped: false
+        )
+        depthDescriptor.usage = [.shaderRead]
+        depthDescriptor.storageMode = .shared
+
+        let outputDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        outputDescriptor.usage = [.shaderWrite]
+        outputDescriptor.storageMode = .private
+
+        guard let inputTexture = device.makeTexture(descriptor: inputDescriptor),
+              let depthTexture = device.makeTexture(descriptor: depthDescriptor),
+              let outputTexture = device.makeTexture(descriptor: outputDescriptor),
+              let commandBuffer = commandQueue.makeCommandBuffer() else {
+            return false
+        }
+
+        let depthValues = hasDepth
+            ? depthScene.depthMeters
+            : [settings.focusDistanceMeters]
+        depthValues.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return }
+            depthTexture.replace(
+                region: MTLRegionMake2D(0, 0, depthWidth, depthHeight),
+                mipmapLevel: 0,
+                withBytes: base,
+                bytesPerRow: depthWidth * MemoryLayout<Float>.size
+            )
+        }
+
+        let linearColorSpace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)
+            ?? CGColorSpaceCreateDeviceRGB()
+        let normalizedImage = image.transformed(
+            by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY)
+        )
+        ciContext.render(
+            normalizedImage,
+            to: inputTexture,
+            commandBuffer: commandBuffer,
+            bounds: CGRect(origin: .zero, size: extent.size),
+            colorSpace: linearColorSpace
+        )
+
+        var uniforms = makeUniforms(
+            film: film,
+            lens: lens,
+            settings: settings,
+            toggles: .allOn,
+            meteredEV100: meteredEV100,
+            frameSeed: frameSeed
+        )
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return false }
+        encoder.setComputePipelineState(pipeline)
+        encoder.setTexture(inputTexture, index: 0)
+        encoder.setTexture(outputTexture, index: 1)
+        encoder.setTexture(depthTexture, index: 2)
+        encoder.setBytes(&uniforms, length: MemoryLayout<FilmUniforms>.stride, index: 0)
+
+        let threadWidth = min(16, pipeline.threadExecutionWidth)
+        let threadHeight = max(1, pipeline.maxTotalThreadsPerThreadgroup / threadWidth)
+        let threadgroup = MTLSize(width: threadWidth, height: threadHeight, depth: 1)
+        let grid = MTLSize(
+            width: (width + threadWidth - 1) / threadWidth,
+            height: (height + threadHeight - 1) / threadHeight,
+            depth: 1
+        )
+        encoder.dispatchThreadgroups(grid, threadsPerThreadgroup: threadgroup)
+        encoder.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        guard commandBuffer.status == .completed,
+              let outputImage = CIImage(
+                mtlTexture: outputTexture,
+                options: [.colorSpace: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()]
+              ) else {
+            return false
+        }
+
+        let outputColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        try ciContext.writeJPEGRepresentation(
+            of: outputImage,
+            to: outputURL,
+            colorSpace: outputColorSpace,
+            options: [:]
+        )
+        return true
+    }
+
     private func integrateTemporalExposure(
         _ scene: SyntheticLinearScene,
         priorScenes: [SyntheticLinearScene],
@@ -434,7 +581,7 @@ final class MetalFilmPipeline: @unchecked Sendable {
         )
     }
 
-    private func renderCPUFallback(
+    func renderCPUFallback(
         scene: SyntheticLinearScene,
         film: FilmStock,
         lens: LensProfile,

@@ -16,6 +16,13 @@
     { "path": "IMPLEMENTATION_STATUS.md", "target-membership": [ "HalideRollTests/resources" ] },
     {
       "kind": "group",
+      "path": "copilot-skills",
+      "children": [
+        { "path": "copilot-instructions.template.md", "target-membership": [ "Untitled Project/resources" ] },
+        { "path": "README.md", "target-membership": [ "Untitled Project/resources" ] },
+      ],
+    }, {
+      "kind": "group",
       "name": "Products",
       "children": [
         { "path": "<PRODUCTS>/Untitled Project.app", "id": "000000000000000000000120", "type": "wrapper.application", "index": false },
@@ -60,7 +67,7 @@
         "INFOPLIST_KEY_LSApplicationCategoryType": "public.app-category.photography",
         "INFOPLIST_KEY_NSCameraUsageDescription": "Halide Roll uses the camera to capture photos on your film roll.",
         "INFOPLIST_KEY_NSMotionUsageDescription": "Halide Roll measures camera movement during slow shutter exposures to simulate physically grounded motion blur.",
-        "INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription": "Halide Roll saves developed film scans to your Photos library when you export them.",
+        "INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription": "Halide Roll adds the film scans you choose to save to your photo library.",
         "INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]": "YES",
         "INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]": "YES",
         "INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents[sdk=iphoneos*]": "YES",

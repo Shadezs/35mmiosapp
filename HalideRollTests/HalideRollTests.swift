@@ -83,6 +83,75 @@ struct HalideRollTests {
         #expect(normal > pulled)
     }
 
+    @Test func filmScanRampIsMonotonicOnCPUAndGPU() throws {
+        let bundledCatalog = GearCatalog.loadFromBundle(bundle: Bundle(for: BundleAnchor.self))
+        let catalog = bundledCatalog.films.isEmpty ? GearCatalog.shared : bundledCatalog
+        let films = catalog.films.isEmpty ? GearCatalog.shared.films : catalog.films
+        try #require(!films.isEmpty, "The film catalog must load for the ramp test.")
+        let lens = try #require(catalog.lenses.first ?? GearCatalog.shared.lenses.first)
+        let pipeline = MetalFilmPipeline()
+
+        let width = 256
+        var pixels: [Float] = []
+        pixels.reserveCapacity(width * 4)
+        for index in 0..<width {
+            let gray = Float(index) / Float(width - 1)
+            pixels.append(contentsOf: [gray, gray, gray, 1.0])
+        }
+        let scene = SyntheticLinearScene(width: width, height: 1, rgbaFloat32: pixels, depthMeters: [])
+
+        var toggles = EffectToggles.allOn
+        toggles.lensEffects = false
+        toggles.apertureEffects = false
+        toggles.shutterEffects = false
+        toggles.halation = false
+        toggles.grain = false
+
+        let settings = CameraSettings(aperture: 4.0, shutterSeconds: 1.0 / 125.0, iso: 400)
+        let meteredEV100 = PipelineMath.ev100(
+            aperture: settings.aperture,
+            shutterSeconds: settings.shutterSeconds,
+            iso: Float(settings.iso)
+        )
+
+        for film in films {
+            let cpuImage = try #require(
+                pipeline.renderCPUFallback(
+                    scene: scene,
+                    film: film,
+                    lens: lens,
+                    settings: settings,
+                    toggles: toggles,
+                    meteredEV100: meteredEV100,
+                    frameSeed: 17
+                )
+            )
+            let cpuFailure = firstMonotonicityFailure(in: cpuImage)
+            #expect(cpuFailure == nil, "CPU \(film.id): \(cpuFailure ?? "no failure")")
+        }
+
+        guard pipeline.isMetalAvailable else {
+            #expect(pipeline.isMetalAvailable, "GPU ramp checks require an available Metal device.")
+            return
+        }
+
+        for film in films {
+            let gpuImage = try #require(
+                pipeline.render(
+                    scene: scene,
+                    film: film,
+                    lens: lens,
+                    settings: settings,
+                    toggles: toggles,
+                    meteredEV100: meteredEV100,
+                    frameSeed: 17
+                )
+            )
+            let gpuFailure = firstMonotonicityFailure(in: gpuImage)
+            #expect(gpuFailure == nil, "GPU \(film.id): \(gpuFailure ?? "no failure")")
+        }
+    }
+
     @Test func slideAndNegativeScanDirection() {
         let curve = ChannelCurve(dMin: 0.10, dMax: 2.50, gamma: 1.0, toe: 0.25, shoulder: 0.25, exposureOffset: 0.0)
         let negDark = PipelineMath.scanDensityToLinear(density: 0.3, curve: curve, type: .negative)
@@ -144,15 +213,15 @@ struct HalideRollTests {
         #expect(PipelineMath.starburstStrength(aperture: 16.0) == 1.0)
     }
 
-    @Test func rollHidesFramesUntilFullAndDeveloped() throws {
+    @Test func rollCanDevelopPartialOrFullAndThenLocks() throws {
         var roll = FilmRoll(length: .twentyFour, filmID: "solis-400")
         let renderedPixel = try #require(
             SyntheticSceneGenerator.makeCGImage(rgba8: [120, 90, 60, 255], width: 1, height: 1)
         )
 
         #expect(roll.remainingFrames == 24)
-        let earlyDevelopmentSucceeded = roll.develop { _ in renderedPixel }
-        #expect(!earlyDevelopmentSucceeded)
+        #expect(!roll.canDevelop)
+        #expect(!roll.develop { _ in renderedPixel })
         #expect(!roll.isDeveloped)
 
         let catalog = GearCatalog.shared
@@ -163,6 +232,19 @@ struct HalideRollTests {
             depthMeters: [2.0]
         )
         let testLens = catalog.lens(id: "luminar-35")
+
+        var partialRoll = FilmRoll(length: .twentyFour, filmID: "solis-400")
+        #expect(partialRoll.append(
+            scene: scene,
+            settings: CameraSettings(),
+            lens: testLens,
+            meteredEV100: 9.8
+        ))
+        #expect(partialRoll.canDevelop)
+        #expect(partialRoll.develop { _ in renderedPixel })
+        #expect(partialRoll.developedFrames?.count == 1)
+        #expect(!partialRoll.canExpose)
+
         for _ in 0..<24 {
             let appended = roll.append(
                 scene: scene,
@@ -199,5 +281,24 @@ struct HalideRollTests {
     }
 }
 
+
+private func firstMonotonicityFailure(in image: CGImage) -> String? {
+    guard let providerData = image.dataProvider?.data else {
+        return "missing pixel data"
+    }
+    let data = providerData as Data
+    let luminances = (0..<image.width).map { x -> Float in
+        let offset = x * 4
+        let red = PipelineMath.srgbToLinear(Float(data[offset]) / 255.0)
+        let green = PipelineMath.srgbToLinear(Float(data[offset + 1]) / 255.0)
+        let blue = PipelineMath.srgbToLinear(Float(data[offset + 2]) / 255.0)
+        return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+    }
+
+    for index in 1..<luminances.count where luminances[index] < luminances[index - 1] {
+        return "input step \(index - 1)->\(index) decreased from \(luminances[index - 1]) to \(luminances[index])"
+    }
+    return nil
+}
 
 private final class BundleAnchor {}

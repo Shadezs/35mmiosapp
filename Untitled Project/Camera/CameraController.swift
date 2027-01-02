@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import CoreImage
 import CoreMotion
+import ImageIO
 import Combine
 #if canImport(UIKit)
 import UIKit
@@ -9,12 +10,14 @@ import UIKit
 
 /// Result of a single shutter release before film development.
 nonisolated struct RawCapturePayload: Sendable {
-    let rawDNGData: Data?
+    let imageData: Data?
+    let isBayerRAW: Bool
     let linearRGBA16Data: Data?
-    let depthData: Data?
+    let depthMap: LinearDepthMap?
     let width: Int
     let height: Int
     let sceneMeanLuminance: Float
+    let meteredEV100: Float
     let usedSyntheticFallback: Bool
     let capturedAt: Date
     let motionVector: SIMD2<Float>
@@ -29,6 +32,7 @@ final class CameraController: NSObject {
     var isAuthorized = false
     var isRAWAvailable = false
     var isDepthAvailable = false
+    var isManualFocusSupported = false
     var isHardwareApertureAdjustable = false
     var statusMessage: LocalizedStringResource = "Ready"
     var meteredEV100: Float = 9.8
@@ -41,6 +45,8 @@ final class CameraController: NSObject {
     @ObservationIgnored private let sessionQueue = DispatchQueue(label: "com.halideroll.camera.session")
     @ObservationIgnored private let photoOutput = AVCapturePhotoOutput()
     @ObservationIgnored private let videoOutput = AVCaptureVideoDataOutput()
+    @ObservationIgnored private let depthOutput = AVCaptureDepthDataOutput()
+    @ObservationIgnored private var depthSynchronizer: AVCaptureDataOutputSynchronizer?
     @ObservationIgnored private let videoQueue = DispatchQueue(label: "com.halideroll.camera.video")
     @ObservationIgnored private nonisolated(unsafe) let previewCIContext = CIContext()
     @ObservationIgnored private nonisolated(unsafe) var lastPreviewFrameTime: TimeInterval = 0
@@ -49,8 +55,9 @@ final class CameraController: NSObject {
     @ObservationIgnored private nonisolated(unsafe) weak var meteringDevice: AVCaptureDevice?
     private var activeContinuation: CheckedContinuation<RawCapturePayload?, Never>?
     private var pendingRawData: Data?
-    private var pendingDepthData: Data?
+    private var pendingDepthData: LinearDepthMap?
     private var pendingProcessedData: Data?
+    private var pendingMeteredEV100: Float = 9.8
     private var isConfigured = false
 
     #if targetEnvironment(simulator)
@@ -145,6 +152,20 @@ final class CameraController: NSObject {
             return
         }
 
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            if device.isExposureModeSupported(.continuousAutoExposure) {
+                device.exposureMode = .continuousAutoExposure
+            } else if device.isExposureModeSupported(.autoExpose) {
+                device.exposureMode = .autoExpose
+            } else {
+                NSLog("Halide Roll camera does not support automatic exposure.")
+            }
+        } catch {
+            NSLog("Halide Roll could not enable automatic camera exposure: %@", String(describing: error))
+        }
+
         session.addInput(input)
         videoDevice = device
         meteringDevice = device
@@ -161,16 +182,29 @@ final class CameraController: NSObject {
         videoOutput.videoSettings = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
         ]
-        videoOutput.setSampleBufferDelegate(self, queue: videoQueue)
-        if session.canAddOutput(videoOutput) {
+        let rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
+        let portraitAngle = rotationCoordinator.videoRotationAngleRelative(toDeviceOrientation: .portrait)
+        let canAddVideoOutput = session.canAddOutput(videoOutput)
+        if canAddVideoOutput {
             session.addOutput(videoOutput)
-            if let connection = videoOutput.connection(with: .video) {
-                let rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
-                let portraitAngle = rotationCoordinator.videoRotationAngleRelative(toDeviceOrientation: .portrait)
-                if connection.isVideoRotationAngleSupported(portraitAngle) {
-                    connection.videoRotationAngle = portraitAngle
-                }
+            if let connection = videoOutput.connection(with: .video),
+               connection.isVideoRotationAngleSupported(portraitAngle) {
+                connection.videoRotationAngle = portraitAngle
             }
+        }
+
+        if canAddVideoOutput, session.canAddOutput(depthOutput) {
+            depthOutput.alwaysDiscardsLateDepthData = true
+            session.addOutput(depthOutput)
+            if let connection = depthOutput.connection(with: .depthData),
+               connection.isVideoRotationAngleSupported(portraitAngle) {
+                connection.videoRotationAngle = portraitAngle
+            }
+            let synchronizer = AVCaptureDataOutputSynchronizer(dataOutputs: [videoOutput, depthOutput])
+            synchronizer.setDelegate(self, queue: videoQueue)
+            depthSynchronizer = synchronizer
+        } else if canAddVideoOutput {
+            videoOutput.setSampleBufferDelegate(self, queue: videoQueue)
         }
 
         session.commitConfiguration()
@@ -178,11 +212,13 @@ final class CameraController: NSObject {
 
         let hasRaw = !photoOutput.availableRawPhotoPixelFormatTypes.isEmpty
         let hasDepth = photoOutput.isDepthDataDeliverySupported
+        let supportsManualFocus = device.isLockingFocusWithCustomLensPositionSupported
         let adjustableAperture = device.activeFormat.minLensAperture < device.activeFormat.maxLensAperture
 
         Task { @MainActor in
             self.isRAWAvailable = hasRaw
             self.isDepthAvailable = hasDepth
+            self.isManualFocusSupported = supportsManualFocus
             self.isHardwareApertureAdjustable = adjustableAperture
             if hasRaw {
                 self.statusMessage = hasDepth ? "Bayer RAW + Depth" : "Bayer RAW"
@@ -192,47 +228,26 @@ final class CameraController: NSObject {
         }
     }
 
-    /// Applies manual exposure and focus settings to hardware when supported.
-    /// Note: on fixed-aperture iPhones, aperture EV delta is simulated in linear Metal pipeline.
+    /// Applies manual focus to hardware; shutter, aperture, and ISO remain simulated in the film pipeline.
     func applyHardwareSettings(_ settings: CameraSettings, lens: LensProfile) {
         guard !isSimulator, let device = videoDevice else { return }
-        sessionQueue.async {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
             do {
                 try device.lockForConfiguration()
                 defer { device.unlockForConfiguration() }
 
-                // Exposure duration & ISO
-                let format = device.activeFormat
-                let minSec = CMTimeGetSeconds(format.minExposureDuration)
-                let maxSec = CMTimeGetSeconds(format.maxExposureDuration)
-                let clampedSec = max(minSec, min(maxSec, Double(settings.shutterSeconds)))
-                let duration = CMTimeMakeWithSeconds(clampedSec, preferredTimescale: 1_000_000)
-                let clampedISO = max(format.minISO, min(format.maxISO, Float(settings.iso)))
-
-                if format.minLensAperture < format.maxLensAperture {
-                    let clampedAperture = max(format.minLensAperture, min(format.maxLensAperture, settings.aperture))
-                    if format.supportsExposureModeCustom(
-                        lensAperture: clampedAperture,
-                        duration: duration,
-                        iso: clampedISO
-                    ) {
-                        device.setExposureModeCustom(lensAperture: clampedAperture, duration: duration, iso: clampedISO)
-                    } else {
-                        device.setExposureModeCustom(duration: duration, iso: clampedISO)
-                    }
-                } else {
-                    device.setExposureModeCustom(duration: duration, iso: clampedISO)
-                }
-
-                // Focus
                 if settings.manualFocusEnabled && device.isLockingFocusWithCustomLensPositionSupported {
-                    let pos = settings.normalizedFocusPosition(minDistance: lens.minFocusDistanceM)
-                    device.setFocusModeLocked(lensPosition: pos)
+                    let position = settings.normalizedFocusPosition(minDistance: lens.minFocusDistanceM)
+                    device.setFocusModeLocked(lensPosition: position)
                 } else if device.isFocusModeSupported(.continuousAutoFocus) {
                     device.focusMode = .continuousAutoFocus
                 }
             } catch {
-                // Keep UI responsive; software exposure pipeline still models the exact EV delta.
+                NSLog("Halide Roll could not apply camera focus settings: %@", String(describing: error))
+                Task { @MainActor [weak self] in
+                    self?.statusMessage = "Could not apply camera focus settings"
+                }
             }
         }
     }
@@ -240,15 +255,30 @@ final class CameraController: NSObject {
     func resetToAutoExposure() {
         guard !isSimulator, let device = videoDevice else { return }
         sessionQueue.async {
-            try? device.lockForConfiguration()
-            if device.isExposureModeSupported(.continuousAutoExposure) {
-                device.exposureMode = .continuousAutoExposure
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                if device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposureMode = .continuousAutoExposure
+                }
+                if device.isFocusModeSupported(.continuousAutoFocus) {
+                    device.focusMode = .continuousAutoFocus
+                }
+            } catch {
+                NSLog("Halide Roll could not restore automatic camera exposure: %@", String(describing: error))
             }
-            if device.isFocusModeSupported(.continuousAutoFocus) {
-                device.focusMode = .continuousAutoFocus
-            }
-            device.unlockForConfiguration()
         }
+    }
+
+    nonisolated private static func readMeterEV100(from device: AVCaptureDevice) -> Float? {
+        let shutterSeconds = Float(CMTimeGetSeconds(device.exposureDuration))
+        let iso = device.iso
+        guard shutterSeconds > 0, iso > 0 else { return nil }
+        return PipelineMath.ev100(
+            aperture: device.lensAperture,
+            shutterSeconds: shutterSeconds,
+            iso: iso
+        )
     }
 
     /// Captures a single latent frame (Bayer RAW DNG + Depth when supported, else nil for fallback).
@@ -263,9 +293,15 @@ final class CameraController: NSObject {
                     continuation.resume(returning: nil)
                     return
                 }
+                guard let device = self.videoDevice,
+                      let meteredEV100 = Self.readMeterEV100(from: device) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
                 self.pendingRawData = nil
                 self.pendingDepthData = nil
                 self.pendingProcessedData = nil
+                self.pendingMeteredEV100 = meteredEV100
                 self.activeContinuation = continuation
 
                 let settings: AVCapturePhotoSettings
@@ -297,7 +333,10 @@ extension CameraController: AVCapturePhotoCaptureDelegate {
     ) {
         guard error == nil, let data = photo.fileDataRepresentation() else { return }
         let isRaw = photo.isRawPhoto
-        let depthMapData = extractNormalizedDepthData(from: photo.depthData)
+        let orientationValue = (photo.metadata[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value ?? 1
+        let imageOrientation = CGImagePropertyOrientation(rawValue: orientationValue) ?? .up
+        let orientedDepthData = photo.depthData?.applyingExifOrientation(imageOrientation)
+        let depthMap = extractDepthMap(from: orientedDepthData)
 
         Task { @MainActor in
             if isRaw {
@@ -305,8 +344,8 @@ extension CameraController: AVCapturePhotoCaptureDelegate {
             } else {
                 self.pendingProcessedData = data
             }
-            if let depthMapData {
-                self.pendingDepthData = depthMapData
+            if let depthMap {
+                self.pendingDepthData = depthMap
             }
         }
     }
@@ -324,12 +363,14 @@ extension CameraController: AVCapturePhotoCaptureDelegate {
                 return
             }
             let payload = RawCapturePayload(
-                rawDNGData: self.pendingRawData ?? self.pendingProcessedData,
+                imageData: self.pendingRawData ?? self.pendingProcessedData,
+                isBayerRAW: self.pendingRawData != nil,
                 linearRGBA16Data: nil,
-                depthData: self.pendingDepthData,
+                depthMap: self.pendingDepthData,
                 width: Int(resolvedSettings.photoDimensions.width),
                 height: Int(resolvedSettings.photoDimensions.height),
                 sceneMeanLuminance: 0.18,
+                meteredEV100: self.pendingMeteredEV100,
                 usedSyntheticFallback: false,
                 capturedAt: Date(),
                 motionVector: .zero
@@ -338,45 +379,68 @@ extension CameraController: AVCapturePhotoCaptureDelegate {
         }
     }
 
-    nonisolated private func extractNormalizedDepthData(from depthData: AVDepthData?) -> Data? {
+    nonisolated private func extractDepthMap(from depthData: AVDepthData?) -> LinearDepthMap? {
         guard let depth = depthData?.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32) else {
             return nil
         }
         let buffer = depth.depthDataMap
-        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
-        let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+
+        let width = CVPixelBufferGetWidth(buffer)
         let height = CVPixelBufferGetHeight(buffer)
-        return Data(bytes: base, count: bytesPerRow * height)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+        guard width > 0, height > 0, bytesPerRow >= width * MemoryLayout<Float>.size else { return nil }
+
+        var depthMeters = [Float](repeating: 0, count: width * height)
+        for y in 0..<height {
+            let row = base.advanced(by: y * bytesPerRow).assumingMemoryBound(to: Float.self)
+            for x in 0..<width {
+                let value = row[x]
+                depthMeters[y * width + x] = value.isFinite && value > 0 ? value : 0
+            }
+        }
+        return LinearDepthMap(width: width, height: height, depthMeters: depthMeters)
     }
 }
 
-extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
+extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureDataOutputSynchronizerDelegate {
     nonisolated func captureOutput(
         _ output: AVCaptureOutput,
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        processVideoFrame(from: pixelBuffer, depthData: nil)
+    }
+
+    nonisolated func dataOutputSynchronizer(
+        _ synchronizer: AVCaptureDataOutputSynchronizer,
+        didOutput synchronizedDataCollection: AVCaptureSynchronizedDataCollection
+    ) {
+        guard let videoData = synchronizedDataCollection.synchronizedData(for: videoOutput) as? AVCaptureSynchronizedSampleBufferData,
+              !videoData.sampleBufferWasDropped,
+              let pixelBuffer = CMSampleBufferGetImageBuffer(videoData.sampleBuffer) else { return }
+
+        let synchronizedDepth = synchronizedDataCollection.synchronizedData(for: depthOutput) as? AVCaptureSynchronizedDepthData
+        let depthData = synchronizedDepth.flatMap { $0.depthDataWasDropped ? nil : $0.depthData }
+        processVideoFrame(from: pixelBuffer, depthData: depthData)
+    }
+
+    nonisolated private func processVideoFrame(from pixelBuffer: CVPixelBuffer, depthData: AVDepthData?) {
         let now = Date.timeIntervalSinceReferenceDate
         var previewScene: SyntheticLinearScene?
         if now - lastPreviewFrameTime >= 1.0 / 24.0 {
             lastPreviewFrameTime = now
-            if let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
-                previewScene = makeLinearPreviewScene(from: pixelBuffer)
-            }
+            previewScene = makeLinearPreviewScene(from: pixelBuffer, depthData: depthData)
         }
 
         var meterEV100: Float?
         if now - lastMeterUpdateTime >= 0.25 {
             lastMeterUpdateTime = now
             if let device = meteringDevice {
-                let shutter = Float(CMTimeGetSeconds(device.exposureDuration))
-                let aperture = device.lensAperture
-                let iso = device.iso
-                if shutter > 0, iso > 0 {
-                    meterEV100 = PipelineMath.ev100(aperture: aperture, shutterSeconds: shutter, iso: iso)
-                }
+                meterEV100 = Self.readMeterEV100(from: device)
             }
         }
 
@@ -392,7 +456,10 @@ extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
         }
     }
 
-    nonisolated private func makeLinearPreviewScene(from pixelBuffer: CVPixelBuffer) -> SyntheticLinearScene? {
+    nonisolated private func makeLinearPreviewScene(
+        from pixelBuffer: CVPixelBuffer,
+        depthData: AVDepthData?
+    ) -> SyntheticLinearScene? {
         let image = CIImage(cvPixelBuffer: pixelBuffer)
         let extent = image.extent.integral
         guard extent.width > 0, extent.height > 0 else { return nil }
@@ -417,11 +484,12 @@ extension CameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
                 colorSpace: colorSpace
             )
         }
-        return SyntheticLinearScene(
+        let scene = SyntheticLinearScene(
             width: width,
             height: height,
             rgbaFloat32: pixels,
-            depthMeters: [Float](repeating: 2.0, count: width * height)
+            depthMeters: []
         )
+        return scene.replacingDepthMap(extractDepthMap(from: depthData), fallbackMeters: 2.0)
     }
 }
